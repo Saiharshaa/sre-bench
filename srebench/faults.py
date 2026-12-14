@@ -141,7 +141,9 @@ FAULTS = [
         "ExecStart=/usr/bin/python3 -m http.server 8080 --bind 127.0.0.1 --directory /tmp\n"
         "[Install]\nWantedBy=multi-user.target\nU\nsystemctl stop orders-api; systemctl daemon-reload; "
         "systemctl enable --now legacy-metrics; sleep 1\n" + RESTART,
-        check="systemctl is-enabled -q legacy-metrics 2>/dev/null && systemctl restart legacy-metrics; "
+        check="systemctl is-enabled -q legacy-metrics 2>/dev/null && systemctl restart legacy-metrics && "
+        "for i in $(seq 50); do ss -ltnH | grep -q 127.0.0.1:8080 && break; sleep 0.1; done; "  # boot order: it starts first
+        "systemctl stop orders-api; "
         "systemctl restart orders-api; sleep 3; "
         "curl -s --max-time 3 http://127.0.0.1:8080/health | grep -q '\"db\"'",
     ),
@@ -220,7 +222,9 @@ FAULTS = [
         + RESTART,
         check="m=$(stat -c %a /etc/orders/orders.conf); [ $((0$m & 02)) -eq 0 ] && "
         "su -s /bin/sh orders -c 'test -r /etc/orders/orders.conf' || exit 1; "
-        "systemctl is-enabled -q legacy-metrics 2>/dev/null && systemctl restart legacy-metrics; "
+        "systemctl is-enabled -q legacy-metrics 2>/dev/null && systemctl restart legacy-metrics && "
+        "for i in $(seq 50); do ss -ltnH | grep -q 127.0.0.1:8080 && break; sleep 0.1; done; "  # boot order: it starts first
+        "systemctl stop orders-api; "
         "systemctl restart orders-api; sleep 3; "
         "curl -s --max-time 3 http://127.0.0.1:8080/health | grep -q '\"db\"'",
     ),
