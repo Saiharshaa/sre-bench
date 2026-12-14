@@ -19,3 +19,14 @@ jobs:
       - run: uv venv --python 3.12 && uv pip install -e .
       - run: docker build -q -t sre-bench-host image
       - run: uv run srebench validate --workers 4
+      - name: diagnose host boot
+        if: failure()
+        run: |
+          docker run -d --rm --name diag --network none --cgroupns=host -v /sys/fs/cgroup:/sys/fs/cgroup:rw \
+            --tmpfs /run --tmpfs /run/lock --cap-add SYS_ADMIN sre-bench-host
+          sleep 15
+          docker exec diag systemctl is-system-running || true
+          docker exec diag systemctl --failed --no-pager || true
+          docker exec diag healthcheck || true
+          docker exec diag journalctl -b --no-pager -p warning | tail -40 || true
+          docker logs diag 2>&1 | tail -30
