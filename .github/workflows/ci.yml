@@ -19,18 +19,5 @@ jobs:
       - run: uv venv --python 3.12 && uv pip install -e .
       - run: docker build -q -t sre-bench-host image
       - run: uv run srebench validate --workers 4
-      - name: diagnose host boot
-        if: failure()
-        run: |
-          docker run -d --name diag --network none --cgroupns=host -v /sys/fs/cgroup:/sys/fs/cgroup:rw \
-            --tmpfs /run --tmpfs /run/lock --cap-add SYS_ADMIN sre-bench-host || true
-          docker run -d --name diagpriv --privileged --network none --cgroupns=host -v /sys/fs/cgroup:/sys/fs/cgroup:rw \
-            --tmpfs /run --tmpfs /run/lock sre-bench-host || true
-          sleep 15
-          for c in diag diagpriv; do
-            echo "===== $c: $(docker inspect -f '{{.State.Status}} exit={{.State.ExitCode}}' $c)"
-            docker logs $c 2>&1 | tail -15
-            docker exec $c systemctl is-system-running 2>&1 || true
-            docker exec $c healthcheck 2>&1 || true
-          done
-          cat /proc/self/cgroup; stat -fc %T /sys/fs/cgroup; docker info 2>/dev/null | grep -iE "cgroup|apparmor|seccomp"
+        env:
+          SREBENCH_PRIVILEGED: "1"

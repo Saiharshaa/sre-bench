@@ -10,6 +10,9 @@ import uuid
 DOCKER = shutil.which("docker") or "/Applications/OrbStack.app/Contents/MacOS/xbin/docker"
 IMAGE = os.environ.get("SREBENCH_IMAGE", "sre-bench-host")
 OUT_LIMIT = 6000
+# GitHub's runners confine containers with AppArmor, which stops systemd booting as PID 1 without --privileged.
+# Default stays tighter (CAP_SYS_ADMIN only); CI sets SREBENCH_PRIVILEGED=1 on its throwaway VM.
+PRIVILEGED = os.environ.get("SREBENCH_PRIVILEGED") == "1"
 SERVICES = ("orders-api", "nginx", "cron")
 
 
@@ -39,8 +42,7 @@ class Host:
                 "512m",
                 "--pids-limit",
                 "512",
-                "--cap-add",
-                "SYS_ADMIN",
+                *(["--privileged"] if PRIVILEGED else ["--cap-add", "SYS_ADMIN"]),
                 IMAGE,
             ],
             check=True,

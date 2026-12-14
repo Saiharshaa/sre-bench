@@ -114,6 +114,7 @@ command transcript, and is never re-run or re-paid for.
   long episodes cheap. Thinking blocks are passed back unchanged.
 * **Isolation.** `--network none`, 512 MB memory and 512-PID limits, and a disposable container per episode
   (`docker run --rm`). The container gets `CAP_SYS_ADMIN` so faults can mount tmpfs volumes; run it on a VM you don't
-  mind losing.
+  mind losing. Hosts whose AppArmor stops systemd booting in a container (GitHub's runners do) need
+  `SREBENCH_PRIVILEGED=1`; CI sets it.
 * **Grading is deterministic.** No LLM judges another LLM. Every criterion is a shell check you can read in
   [`srebench/faults.py`](srebench/faults.py) and [`srebench/evaluate.py`](srebench/evaluate.py).
