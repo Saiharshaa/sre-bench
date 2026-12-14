@@ -1,6 +1,12 @@
 #!/usr/bin/env python3
 """orders-api: a tiny service with the dependencies real services have (config, secrets, DNS, disk, lock, port)."""
-import http.server, json, os, socket, sys, time
+
+import http.server
+import json
+import os
+import socket
+import sys
+import time
 
 CONF = "/etc/orders/orders.conf"
 cfg = dict(l.strip().split("=", 1) for l in open(CONF) if "=" in l and not l.startswith("#"))

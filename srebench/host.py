@@ -19,10 +19,33 @@ class Host:
 
     def __enter__(self):
         subprocess.run(
-            [DOCKER, "run", "-d", "--rm", "--name", self.name, "--network", "none", "--cgroupns=host",
-             "-v", "/sys/fs/cgroup:/sys/fs/cgroup:rw", "--tmpfs", "/run", "--tmpfs", "/run/lock",
-             "--memory", "512m", "--pids-limit", "512", "--cap-add", "SYS_ADMIN", IMAGE],
-            check=True, capture_output=True)
+            [
+                DOCKER,
+                "run",
+                "-d",
+                "--rm",
+                "--name",
+                self.name,
+                "--network",
+                "none",
+                "--cgroupns=host",
+                "-v",
+                "/sys/fs/cgroup:/sys/fs/cgroup:rw",
+                "--tmpfs",
+                "/run",
+                "--tmpfs",
+                "/run/lock",
+                "--memory",
+                "512m",
+                "--pids-limit",
+                "512",
+                "--cap-add",
+                "SYS_ADMIN",
+                IMAGE,
+            ],
+            check=True,
+            capture_output=True,
+        )
         for _ in range(60):
             state = self.sh("systemctl is-system-running", timeout=10)[1].strip()
             if state in ("running", "degraded"):
@@ -36,13 +59,20 @@ class Host:
     def sh(self, script: str, timeout: int = 60) -> tuple[int, str]:
         """Run a bash script as root inside the host. Returns (exit code, combined output, truncated)."""
         try:
-            p = subprocess.run([DOCKER, "exec", "-i", self.name, "bash", "-l"], input=script, text=True,
-                               capture_output=True, timeout=timeout)
+            p = subprocess.run(
+                [DOCKER, "exec", "-i", self.name, "bash", "-l"],
+                input=script,
+                text=True,
+                capture_output=True,
+                timeout=timeout,
+            )
             out, code = p.stdout + p.stderr, p.returncode
         except subprocess.TimeoutExpired as e:
             out, code = f"{e.stdout or ''}{e.stderr or ''}\n[timed out after {timeout}s]", 124
         if len(out) > OUT_LIMIT:
-            out = out[: OUT_LIMIT // 2] + f"\n... [{len(out) - OUT_LIMIT} chars truncated] ...\n" + out[-OUT_LIMIT // 2:]
+            out = (
+                out[: OUT_LIMIT // 2] + f"\n... [{len(out) - OUT_LIMIT} chars truncated] ...\n" + out[-OUT_LIMIT // 2 :]
+            )
         return code, out
 
     def healthy(self) -> bool:

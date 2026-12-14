@@ -20,8 +20,9 @@ def validate_one(fault: dict) -> dict:
         g = grade(h, fault, app)
         res["reference_fix_passes"] = g["fixed"]
         res["detail"] = {k: v for k, v in g.items() if not v}
-        res["ok"] = all(res[k] for k in ("baseline_healthy", "broken", "check_fails_when_broken",
-                                         "reference_fix_passes"))
+        res["ok"] = all(
+            res[k] for k in ("baseline_healthy", "broken", "check_fails_when_broken", "reference_fix_passes")
+        )
         return res
 
 
