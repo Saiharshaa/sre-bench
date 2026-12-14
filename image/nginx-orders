@@ -1,0 +1,7 @@
+server {
+    listen 80;
+    listen 443 ssl;
+    ssl_certificate     /etc/nginx/tls/orders.crt;
+    ssl_certificate_key /etc/nginx/tls/orders.key;
+    location / { proxy_pass http://127.0.0.1:8080; }
+}

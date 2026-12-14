@@ -1,0 +1,15 @@
+[Unit]
+Description=orders-api
+After=network.target
+
+[Service]
+User=orders
+Group=orders
+EnvironmentFile=/etc/orders/orders.env
+RuntimeDirectory=orders
+ExecStart=/usr/bin/python3 /opt/orders/app.py
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
