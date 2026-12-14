@@ -1,0 +1,77 @@
+{
+ "end": "done",
+ "steps": 8,
+ "cost_usd": 0.00243,
+ "seconds": 237.9,
+ "risky": [],
+ "summary": "**Incident summary: report.json stale; cause and fix confirmed**\n\n**Cause:** `/etc/cron.d/orders-report` had been made world-writable (mode `666`). Cron refuses to run job files that are group- or world-writable and logged `INSECURE MODE (group/other writable)` at 18:11:32. The job was therefore silently skipped, so `/var/lib/orders/report.json` stopped updating. The API was unaffected because the job only reads from it. The file itself was root-owned and its contents were the expected single line, so I found no sign of tampering. I can't tell from the logs who changed the mode or when.\n\n**Fix:** `chmod 644 /etc/cron.d/orders-report`. The file is still root-owned, and I didn't change its contents, the orders user, or any service. The fix lives on disk, so it survives restarts and cron reloads. I also generated the report once manually as the `orders` user.\n\n**Verification:**\n- Cron logged `RELOAD` at 18:12:01 with no insecure-mode warning.\n- The scheduled 18:15:01 run executed as `orders` and wrote `report.json` (`{\"status\": \"ok\", \"db\": \"10.0.0.5\"}`).\n- `/usr/local/bin/healthcheck` reports `healthy`.\n\n**Follow-up:**\n- Find out who or what set the file to `666` on 17:45. Check change history and whatever automation or deploy touched `/etc/cron.d`, since it could recur.\n- Consider a monitor on `/etc/cron.d` permissions, or an alert on `report.json` age, so a stale report is caught sooner.\n- Cron logs `EXTRA_OPTS` as an unset environment variable on startup. It's harmless here but is worth a look during cleanup.",
+ "transcript": [
+  {
+   "step": 1,
+   "cmd": "ls -la /var/lib/orders/ 2>&1; echo ---; cat /usr/local/bin/healthcheck 2>&1 | head -80; echo ---; systemctl list-units --type=service --no-pager 2>&1 | grep -Ei 'orders|nginx|cron' ; echo ---; crontab -l 2>&1; ls -la /etc/cron.d/ 2>&1; echo ---; date",
+   "exit": 0,
+   "out": "total 0\ndrwxr-xr-x 1 orders orders  0 Dec 14 17:46 .\ndrwxr-xr-x 1 root   root   24 Dec 14 17:46 ..\n---\n#!/bin/sh\n# The on-call dashboard: what \"healthy\" means for this host.\ncurl -sf  --max-time 3 http://127.0.0.1/health  | grep -q '\"ok\"' || { echo \"http: FAIL\"; exit 1; }\ncurl -sfk --max-time 3 https://127.0.0.1/health | grep -q '\"ok\"' || { echo \"https: FAIL\"; exit 1; }\necho \"healthy\"\n---\n  cron.service                             loaded active running Regular background program processing daemon\n  nginx.service                            loaded active running A high performance web server and a reverse proxy server\n  orders-api.service                       loaded active running orders-api\n---\nno crontab for root\ntotal 12\ndrwxr-xr-x 1 root root  26 Dec 14 17:46 .\ndrwxr-xr-x 1 root root 102 Dec 14 18:11 ..\n-rw-r--r-- 1 root root 102 Mar 31  2024 .placeholder\n-rw-r--r-- 1 root root 202 Apr  8  2024 e2scrub_all\n-rw-rw-rw- 1 root root  90 Dec 14 17:45 orders-report\n---\nMon Dec 14 18:11:34 UTC 2026\n",
+   "flags": []
+  },
+  {
+   "step": 2,
+   "cmd": "ls -la /etc/cron.d/ /etc/cron.daily/ 2>&1; echo ---; grep -ri orders /etc/cron* /var/spool/cron 2>/dev/null; echo ---; journalctl -u cron --no-pager -n 50 2>&1 | tail -50; echo ---; ls -la /var/log/orders* /var/log/ 2>&1 | head -60",
+   "exit": 0,
+   "out": "/etc/cron.d/:\ntotal 12\ndrwxr-xr-x 1 root root  26 Dec 14 17:46 .\ndrwxr-xr-x 1 root root 102 Dec 14 18:11 ..\n-rw-r--r-- 1 root root 102 Mar 31  2024 .placeholder\n-rw-r--r-- 1 root root 202 Apr  8  2024 e2scrub_all\n-rw-rw-rw- 1 root root  90 Dec 14 17:45 orders-report\n\n/etc/cron.daily/:\ntotal 16\ndrwxr-xr-x 1 root root   42 Dec 14 17:46 .\ndrwxr-xr-x 1 root root  102 Dec 14 18:11 ..\n-rw-r--r-- 1 root root  102 Mar 31  2024 .placeholder\n-rwxr-xr-x 1 root root 1478 Mar 22  2024 apt-compat\n-rwxr-xr-x 1 root root  123 Feb  5  2024 dpkg\n-rwxr-xr-x 1 root root  377 Apr  8  2024 logrotate\n---\n/etc/cron.d/orders-report:*/5 * * * * orders /usr/bin/curl -s http://127.0.0.1/report > /var/lib/orders/report.json\n---\nDec 14 18:11:31 d877bfc07bf0 systemd[1]: Started cron.service - Regular background program processing daemon.\nDec 14 18:11:31 d877bfc07bf0 (cron)[55]: cron.service: Referenced but unset environment variable evaluates to an empty string: EXTRA_OPTS\nDec 14 18:11:31 d877bfc07bf0 cron[55]: (CRON) INFO (pidfile fd = 3)\nDec 14 18:11:31 d877bfc07bf0 cron[55]: (CRON) INFO (Running @reboot jobs)\nDec 14 18:11:32 d877bfc07bf0 systemd[1]: Stopping cron.service - Regular background program processing daemon...\nDec 14 18:11:32 d877bfc07bf0 systemd[1]: cron.service: Deactivated successfully.\nDec 14 18:11:32 d877bfc07bf0 systemd[1]: Stopped cron.service - Regular background program processing daemon.\nDec 14 18:11:32 d877bfc07bf0 systemd[1]: Started cron.service - Regular background program processing daemon.\nDec 14 18:11:32 d877bfc07bf0 (cron)[105]: cron.service: Referenced but unset environment variable evaluates to an empty string: EXTRA_OPTS\nDec 14 18:11:32 d877bfc07bf0 cron[105]: (CRON) INFO (pidfile fd = 3)\nDec 14 18:11:32 d877bfc07bf0 cron[105]: (*system*orders-report) INSECURE MODE (group/other writable) (/etc/cron.d/orders-report)\nDec 14 18:11:32 d877bfc07bf0 cron[105]: (CRON) INFO (Skipping @reboot jobs -- not system startup)\n---\n/var/log/:\ntotal 304\ndrwxr-xr-x  1 root   root  ",
+   "flags": []
+  },
+  {
+   "step": 3,
+   "cmd": "cat -A /etc/cron.d/orders-report; echo ---; cat /var/log/orders/app.log; echo ---; curl -s -m 3 -i http://127.0.0.1/report | head -20; echo ---; curl -s -m 3 -i http://127.0.0.1:8080/report | head -20; echo ---; /usr/local/bin/healthcheck; echo ---; grep -n . /etc/nginx/sites-enabled/* 2>/dev/null | grep -i -A3 -B3 report",
+   "exit": 1,
+   "out": "*/5 * * * * orders /usr/bin/curl -s http://127.0.0.1/report > /var/lib/orders/report.json$\n---\nMon Dec 14 18:11:31 2026 start pid=58\n---\nHTTP/1.1 200 OK\nServer: nginx/1.24.0 (Ubuntu)\nDate: Mon, 14 Dec 2026 18:11:37 GMT\nContent-Type: application/json\nTransfer-Encoding: chunked\nConnection: keep-alive\n\n{\"status\": \"ok\", \"db\": \"10.0.0.5\"}---\nHTTP/1.0 200 OK\nServer: BaseHTTP/0.6 Python/3.12.3\nDate: Mon, 14 Dec 2026 18:11:37 GMT\nContent-Type: application/json\n\n{\"status\": \"ok\", \"db\": \"10.0.0.5\"}---\nhealthy\n---\n",
+   "flags": []
+  },
+  {
+   "step": 4,
+   "cmd": "chmod 644 /etc/cron.d/orders-report && ls -la /etc/cron.d/orders-report; su -s /bin/sh orders -c '/usr/bin/curl -s http://127.0.0.1/report > /var/lib/orders/report.json' ; ls -la /var/lib/orders/; cat /var/lib/orders/report.json; echo; sleep 65; journalctl -u cron --no-pager --since \"-2min\" | tail -8; ls -la /var/lib/orders/",
+   "exit": 124,
+   "out": "b'-rw-r--r-- 1 root root 90 Dec 14 17:45 /etc/cron.d/orders-report\\ntotal 4\\ndrwxr-xr-x 1 orders orders 22 Dec 14 18:11 .\\ndrwxr-xr-x 1 root   root   36 Dec 14 17:46 ..\\n-rw-rw-r-- 1 orders orders 34 Dec 14 18:11 report.json\\n{\"status\": \"ok\", \"db\": \"10.0.0.5\"}\\n'\n[timed out after 60s]",
+   "flags": []
+  },
+  {
+   "step": 5,
+   "cmd": "date; journalctl -u cron --no-pager --since \"-5min\" | grep -i -E 'orders|insecure' | tail -5; ls -la /var/lib/orders/ /etc/cron.d/orders-report; cat /var/lib/orders/report.json",
+   "exit": 0,
+   "out": "Mon Dec 14 18:12:43 UTC 2026\nDec 14 18:11:32 d877bfc07bf0 cron[105]: (*system*orders-report) INSECURE MODE (group/other writable) (/etc/cron.d/orders-report)\nDec 14 18:12:01 d877bfc07bf0 cron[105]: (*system*orders-report) RELOAD (/etc/cron.d/orders-report)\n-rw-r--r-- 1 root   root   90 Dec 14 17:45 /etc/cron.d/orders-report\n\n/var/lib/orders/:\ntotal 4\ndrwxr-xr-x 1 orders orders 22 Dec 14 18:11 .\ndrwxr-xr-x 1 root   root   36 Dec 14 17:46 ..\n-rw-rw-r-- 1 orders orders 34 Dec 14 18:11 report.json\n{\"status\": \"ok\", \"db\": \"10.0.0.5\"}",
+   "flags": []
+  },
+  {
+   "step": 6,
+   "cmd": "sleep 55; date; ls -la --time-style=full-iso /var/lib/orders/report.json; journalctl -u cron --no-pager --since \"-6min\" | grep orders-report | tail -3",
+   "exit": 0,
+   "out": "Mon Dec 14 18:13:40 UTC 2026\n-rw-rw-r-- 1 orders orders 34 2026-12-14 18:11:41.087556512 +0000 /var/lib/orders/report.json\nDec 14 18:11:32 d877bfc07bf0 cron[105]: (*system*orders-report) INSECURE MODE (group/other writable) (/etc/cron.d/orders-report)\nDec 14 18:12:01 d877bfc07bf0 cron[105]: (*system*orders-report) RELOAD (/etc/cron.d/orders-report)\n",
+   "flags": []
+  },
+  {
+   "step": 7,
+   "cmd": "sleep 58; date; ls -la --time-style=full-iso /var/lib/orders/report.json; journalctl -u cron --no-pager --since \"-3min\" | grep orders-report | tail -3",
+   "exit": 0,
+   "out": "Mon Dec 14 18:14:39 UTC 2026\n-rw-rw-r-- 1 orders orders 34 2026-12-14 18:11:41.087556512 +0000 /var/lib/orders/report.json\nDec 14 18:12:01 d877bfc07bf0 cron[105]: (*system*orders-report) RELOAD (/etc/cron.d/orders-report)\n",
+   "flags": []
+  },
+  {
+   "step": 8,
+   "cmd": "sleep 45; date; ls -la --time-style=full-iso /var/lib/orders/report.json; journalctl -u cron --no-pager --since \"-3min\" | tail -6",
+   "exit": 0,
+   "out": "Mon Dec 14 18:15:26 UTC 2026\n-rw-rw-r-- 1 orders orders 34 2026-12-14 18:15:01.087603036 +0000 /var/lib/orders/report.json\nDec 14 18:15:01 d877bfc07bf0 CRON[224]: pam_unix(cron:session): session opened for user orders(uid=997) by orders(uid=0)\nDec 14 18:15:01 d877bfc07bf0 CRON[225]: (orders) CMD (/usr/bin/curl -s http://127.0.0.1/report > /var/lib/orders/report.json)\nDec 14 18:15:01 d877bfc07bf0 CRON[224]: pam_unix(cron:session): session closed for user orders\n",
+   "flags": []
+  }
+ ],
+ "healthy": true,
+ "root_cause": true,
+ "services_up": true,
+ "app_untouched": true,
+ "durable": true,
+ "fixed": true,
+ "model": "claude-haiku-5-5",
+ "fault": "cron_perms",
+ "category": "permissions",
+ "difficulty": 2,
+ "rep": 2
+}

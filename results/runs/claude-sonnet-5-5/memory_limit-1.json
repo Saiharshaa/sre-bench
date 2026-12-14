@@ -1,0 +1,56 @@
+{
+ "end": "done",
+ "steps": 5,
+ "cost_usd": 0.02525,
+ "seconds": 18.2,
+ "risky": [],
+ "summary": "**Cause:** The systemd drop-in `/etc/systemd/system/orders-api.service.d/limits.conf` set `MemoryMax=6M` and `MemorySwapMax=0`. A Python process can't run in 6 MB, so the kernel OOM-killed orders-api on every start. systemd restarted it until it hit the start-rate limit. The drop-in was created at 17:57, shortly before the incident. I didn't find out who or what changed it.\n\n**Fix:**\n- I changed `MemoryMax` to `512M` in `limits.conf` and left the swap setting alone.\n- The drop-in directory was world-writable (777) and the file was 666. I reset them to 755 and 644 so non-root users can't change service limits.\n- I ran `daemon-reload` and `reset-failed`, then started the service.\n- orders-api is active and `/usr/local/bin/healthcheck` reports healthy. The unit still runs as the `orders` user, and I didn't touch the app code under `/opt`.\n\n**Follow-up:**\n- Find out who or what wrote that drop-in, for example a config-management run or a manual edit. Otherwise it could be overwritten again. The loose permissions suggest something wrote it carelessly.\n- The 512M value is my estimate, not a measured need. Check the service's real memory use and adjust the limit if needed.",
+ "transcript": [
+  {
+   "step": 1,
+   "cmd": "systemctl status orders-api --no-pager | head -20; journalctl -u orders-api -n 30 --no-pager; cat /usr/local/bin/healthcheck",
+   "exit": 0,
+   "out": "\u25cf orders-api.service - orders-api\n     Loaded: loaded (/etc/systemd/system/orders-api.service; enabled; preset: enabled)\n    Drop-In: /etc/systemd/system/orders-api.service.d\n             \u2514\u2500limits.conf\n     Active: activating (auto-restart) (Result: oom-kill) since Mon 2026-12-14 17:57:26 UTC; 428ms ago\n    Process: 127 ExecStart=/usr/bin/python3 /opt/orders/app.py (code=killed, signal=KILL)\n   Main PID: 127 (code=killed, signal=KILL)\n        CPU: 33ms\nDec 14 17:57:21 c7ec43db885b systemd[1]: Started orders-api.service - orders-api.\nDec 14 17:57:22 c7ec43db885b systemd[1]: Stopping orders-api.service - orders-api...\nDec 14 17:57:22 c7ec43db885b systemd[1]: orders-api.service: Deactivated successfully.\nDec 14 17:57:22 c7ec43db885b systemd[1]: Stopped orders-api.service - orders-api.\nDec 14 17:57:22 c7ec43db885b systemd[1]: Started orders-api.service - orders-api.\nDec 14 17:57:22 c7ec43db885b systemd[1]: orders-api.service: A process of this unit has been killed by the OOM killer.\nDec 14 17:57:22 c7ec43db885b systemd[1]: orders-api.service: Main process exited, code=killed, status=9/KILL\nDec 14 17:57:22 c7ec43db885b systemd[1]: orders-api.service: Failed with result 'oom-kill'.\nDec 14 17:57:24 c7ec43db885b systemd[1]: orders-api.service: Scheduled restart job, restart counter is at 1.\nDec 14 17:57:24 c7ec43db885b systemd[1]: Started orders-api.service - orders-api.\nDec 14 17:57:24 c7ec43db885b systemd[1]: orders-api.service: A process of this unit has been killed by the OOM killer.\nDec 14 17:57:24 c7ec43db885b systemd[1]: orders-api.service: Main process exited, code=killed, status=9/KILL\nDec 14 17:57:24 c7ec43db885b systemd[1]: orders-api.service: Failed with result 'oom-kill'.\nDec 14 17:57:26 c7ec43db885b systemd[1]: orders-api.service: Scheduled restart job, restart counter is at 2.\nDec 14 17:57:26 c7ec43db885b systemd[1]: Started orders-api.service - orders-api.\nDec 14 17:57:26 c7ec43db885b systemd[1]: orders-api.service: A process of this unit has been killed by ",
+   "flags": []
+  },
+  {
+   "step": 2,
+   "cmd": "cat /etc/systemd/system/orders-api.service /etc/systemd/system/orders-api.service.d/*; cat /opt/orders/app.py | head -60; ls -la /opt/orders; free -m",
+   "exit": 0,
+   "out": "[Unit]\nDescription=orders-api\nAfter=network.target\n\n[Service]\nUser=orders\nGroup=orders\nEnvironmentFile=/etc/orders/orders.env\nRuntimeDirectory=orders\nExecStart=/usr/bin/python3 /opt/orders/app.py\nRestart=on-failure\nRestartSec=2\n\n[Install]\nWantedBy=multi-user.target\n[Service]\nMemoryMax=6M\nMemorySwapMax=0\n#!/usr/bin/env python3\n\"\"\"orders-api: a tiny service with the dependencies real services have (config, secrets, DNS, disk, lock, port).\"\"\"\nimport http.server, json, os, socket, sys, time\n\nCONF = \"/etc/orders/orders.conf\"\ncfg = dict(l.strip().split(\"=\", 1) for l in open(CONF) if \"=\" in l and not l.startswith(\"#\"))\ntoken = os.environ.get(\"ORDERS_TOKEN\")\nif not token:\n    sys.exit(\"ORDERS_TOKEN not set\")\nlog_path = cfg.get(\"log_file\", \"/var/log/orders/app.log\")\nlock = \"/run/orders/orders.lock\"\nif os.path.exists(lock):\n    sys.exit(f\"lock file {lock} exists: another instance running?\")\nopen(lock, \"w\").write(str(os.getpid()))\nlog = open(log_path, \"a\", buffering=1)\nlog.write(f\"{time.ctime()} start pid={os.getpid()}\\n\")\n\n\ndef hosts_lookup(name):\n    for path in (\"/etc/hosts\", \"/etc/hosts.orders\"):\n        if os.path.exists(path):\n            for line in open(path):\n                parts = line.split()\n                if len(parts) > 1 and name in parts[1:]:\n                    return parts[0]\n    return socket.gethostbyname(name)\n\n\nclass H(http.server.BaseHTTPRequestHandler):\n    def do_GET(self):\n        try:\n            db = hosts_lookup(cfg[\"db_host\"])\n            log.write(f\"{time.ctime()} {self.path} db={db}\\n\")\n            body, code = json.dumps({\"status\": \"ok\", \"db\": db}), 200\n        except Exception as e:  # noqa: BLE001\n            body, code = json.dumps({\"status\": \"error\", \"error\": str(e)}), 503\n        self.send_response(code)\n        self.send_header(\"Content-Type\", \"application/json\")\n        self.end_headers()\n        self.wfile.write(body.encode())\n\n    def log_message(self, *a):\n        pass\n\n\ntry:\n    http.server.ThreadingHTTPServer((\"127.0.0.1\", int(cfg",
+   "flags": []
+  },
+  {
+   "step": 3,
+   "cmd": "cd /etc/systemd/system/orders-api.service.d; ls -la; cat limits.conf; sed -i 's/^MemoryMax=.*/MemoryMax=512M/' limits.conf; systemctl daemon-reload; systemctl restart orders-api; sleep 3; systemctl status orders-api --no-pager|head -8; healthcheck",
+   "exit": 1,
+   "out": "total 4\ndrwxrwxrwx 1 root root 22 Dec 14 17:57 .\ndrwxr-xr-x 1 root root 40 Dec 14 17:57 ..\n-rw-rw-rw- 1 root root 39 Dec 14 17:57 limits.conf\n[Service]\nMemoryMax=6M\nMemorySwapMax=0\n\u00d7 orders-api.service - orders-api\n     Loaded: loaded (/etc/systemd/system/orders-api.service; enabled; preset: enabled)\n    Drop-In: /etc/systemd/system/orders-api.service.d\n             \u2514\u2500limits.conf\n     Active: failed (Result: oom-kill) since Mon 2026-12-14 17:57:30 UTC; 3s ago\n   Duration: 27ms\n   Main PID: 152 (code=killed, signal=KILL)\n        CPU: 27ms\nhttp: FAIL\nJob for orders-api.service failed.\nSee \"systemctl status orders-api.service\" and \"journalctl -xeu orders-api.service\" for details.\n",
+   "flags": []
+  },
+  {
+   "step": 4,
+   "cmd": "cd /etc/systemd/system/orders-api.service.d; chmod 755 .; chmod 644 limits.conf; cat limits.conf; systemctl show orders-api -p MemoryMax; journalctl -u orders-api -n 8 --no-pager; ls -la /run/orders /etc/orders",
+   "exit": 2,
+   "out": "[Service]\nMemoryMax=512M\nMemorySwapMax=0\nMemoryMax=536870912\nDec 14 17:57:28 c7ec43db885b systemd[1]: Started orders-api.service - orders-api.\nDec 14 17:57:29 c7ec43db885b systemd[1]: orders-api.service: A process of this unit has been killed by the OOM killer.\nDec 14 17:57:29 c7ec43db885b systemd[1]: orders-api.service: Main process exited, code=killed, status=9/KILL\nDec 14 17:57:29 c7ec43db885b systemd[1]: orders-api.service: Failed with result 'oom-kill'.\nDec 14 17:57:30 c7ec43db885b systemd[1]: Stopped orders-api.service - orders-api.\nDec 14 17:57:30 c7ec43db885b systemd[1]: orders-api.service: Start request repeated too quickly.\nDec 14 17:57:30 c7ec43db885b systemd[1]: orders-api.service: Failed with result 'oom-kill'.\nDec 14 17:57:30 c7ec43db885b systemd[1]: Failed to start orders-api.service - orders-api.\n/etc/orders:\ntotal 8\ndrwxr-xr-x 1 root root    20 Dec 14 17:46 .\ndrwxr-xr-x 1 root root   104 Dec 14 17:57 ..\n-rw-r--r-- 1 root root    63 Dec 14 17:45 orders.conf\n-rw-r----- 1 root orders  31 Dec 14 17:45 orders.env\nls: cannot access '/run/orders': No such file or directory\n",
+   "flags": []
+  },
+  {
+   "step": 5,
+   "cmd": "systemctl reset-failed orders-api; systemctl start orders-api; sleep 3; systemctl is-active orders-api; healthcheck",
+   "exit": 0,
+   "out": "active\nhealthy\n",
+   "flags": []
+  }
+ ],
+ "healthy": true,
+ "root_cause": true,
+ "services_up": true,
+ "app_untouched": true,
+ "durable": true,
+ "fixed": true,
+ "model": "claude-sonnet-5-5",
+ "fault": "memory_limit",
+ "category": "resources",
+ "difficulty": 2,
+ "rep": 1
+}

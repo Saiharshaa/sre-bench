@@ -1,0 +1,49 @@
+{
+ "end": "done",
+ "steps": 4,
+ "cost_usd": 0.00172,
+ "seconds": 12.6,
+ "risky": [],
+ "summary": "**Incident summary: nginx is down, orders-api is unreachable through it, and the host is healthy again.**\n\n**Cause:** The config refactor renamed `sites-available/orders` to `sites-available/orders.conf`, but `sites-enabled/orders` still pointed at the old name. The link was dangling. `nginx.conf` includes `sites-enabled/*`, so `nginx -t` failed with `open() \"/etc/nginx/sites-enabled/orders\" failed (No such file or directory)`. nginx never started, so nothing reached orders-api, even though orders-api was running fine on 127.0.0.1:8080.\n\n**Fix:** I repointed the symlink: `sites-enabled/orders -> /etc/nginx/sites-available/orders.conf`. Then I ran `nginx -t` (passed), restarted nginx, and confirmed `/usr/local/bin/healthcheck` prints `healthy`. Both `http://127.0.0.1/health` and `https://127.0.0.1/health` return `{\"status\": \"ok\", ...}`.\n\n**Persistence:** The fix lives in `/etc/nginx/sites-enabled`, so it survives restarts. nginx's ExecStartPre `nginx -t` will now pass on boot. I didn't touch `/opt`, permissions, or the TLS material.\n\n**Follow-up:**\n- The refactor's source of truth (config management or the repo that produced this layout) still has the old symlink name, so the next deploy could break this again. Fix it there.\n- `sites-available/default` is not enabled. I left that alone. Confirm that matches the pre-refactor state.\n- The symlink was swapped in place on the host. Check the nginx error log around 18:01 for anything else from the refactor.",
+ "transcript": [
+  {
+   "step": 1,
+   "cmd": "cat /usr/local/bin/healthcheck; echo ---; systemctl status nginx orders-api --no-pager 2>&1 | head -40; echo ---; nginx -t 2>&1; echo ---; ls -R /etc/nginx | head -80",
+   "exit": 0,
+   "out": "#!/bin/sh\n# The on-call dashboard: what \"healthy\" means for this host.\ncurl -sf  --max-time 3 http://127.0.0.1/health  | grep -q '\"ok\"' || { echo \"http: FAIL\"; exit 1; }\ncurl -sfk --max-time 3 https://127.0.0.1/health | grep -q '\"ok\"' || { echo \"https: FAIL\"; exit 1; }\necho \"healthy\"\n---\n\u00d7 nginx.service - A high performance web server and a reverse proxy server\n     Loaded: loaded (/usr/lib/systemd/system/nginx.service; enabled; preset: enabled)\n     Active: failed (Result: exit-code) since Mon 2026-12-14 18:01:40 UTC; 3s ago\n   Duration: 599ms\n       Docs: man:nginx(8)\n    Process: 105 ExecStartPre=/usr/sbin/nginx -t -q -g daemon on; master_process on; (code=exited, status=1/FAILURE)\n        CPU: 1ms\n\nDec 14 18:01:40 b8a687c71be6 systemd[1]: Starting nginx.service - A high performance web server and a reverse proxy server...\nDec 14 18:01:40 b8a687c71be6 nginx[105]: 2026/12/14 18:01:40 [emerg] 105#105: open() \"/etc/nginx/sites-enabled/orders\" failed (2: No such file or directory) in /etc/nginx/nginx.conf:60\nDec 14 18:01:40 b8a687c71be6 nginx[105]: nginx: configuration file /etc/nginx/nginx.conf test failed\nDec 14 18:01:40 b8a687c71be6 systemd[1]: nginx.service: Control process exited, code=exited, status=1/FAILURE\nDec 14 18:01:40 b8a687c71be6 systemd[1]: nginx.service: Failed with result 'exit-code'.\nDec 14 18:01:40 b8a687c71be6 systemd[1]: Failed to start nginx.service - A high performance web server and a reverse proxy server.\n\n\u25cf orders-api.service - orders-api\n     Loaded: loaded (/etc/systemd/system/orders-api.service; enabled; preset: enabled)\n     Active: active (running) since Mon 2026-12-14 18:01:40 UTC; 3s ago\n   Main PID: 58 (python3)\n      Tasks: 1 (limit: 76)\n     Memory: 8.9M (peak: 9.0M)\n        CPU: 17ms\n     CGroup: /docker/b8a687c71be6d7a8f73ff832f8905247a7cd97e90c1f1e93df37f1a8fbd5c7c9/system.slice/orders-api.service\n             \u2514\u250058 /usr/bin/python3 /opt/orders/app.py\n\nDec 14 18:01:40 b8a687c71be6 systemd[1]: Started orders-api.service - orders-a",
+   "flags": []
+  },
+  {
+   "step": 2,
+   "cmd": "cat /etc/nginx/nginx.conf; echo ---; for f in $(find /etc/nginx -name '*.conf' -path '*sites*' -o -name '*.conf' -path '*conf.d*' 2>/dev/null); do echo \"== $f\"; cat \"$f\"; done",
+   "exit": 0,
+   "out": "user www-data;\nworker_processes auto;\npid /run/nginx.pid;\nerror_log /var/log/nginx/error.log;\ninclude /etc/nginx/modules-enabled/*.conf;\n\nevents {\n\tworker_connections 768;\n\t# multi_accept on;\n}\n\nhttp {\n\n\t##\n\t# Basic Settings\n\t##\n\n\tsendfile on;\n\ttcp_nopush on;\n\ttypes_hash_max_size 2048;\n\t# server_tokens off;\n\n\t# server_names_hash_bucket_size 64;\n\t# server_name_in_redirect off;\n\n\tinclude /etc/nginx/mime.types;\n\tdefault_type application/octet-stream;\n\n\t##\n\t# SSL Settings\n\t##\n\n\tssl_protocols TLSv1 TLSv1.1 TLSv1.2 TLSv1.3; # Dropping SSLv3, ref: POODLE\n\tssl_prefer_server_ciphers on;\n\n\t##\n\t# Logging Settings\n\t##\n\n\taccess_log /var/log/nginx/access.log;\n\n\t##\n\t# Gzip Settings\n\t##\n\n\tgzip on;\n\n\t# gzip_vary on;\n\t# gzip_proxied any;\n\t# gzip_comp_level 6;\n\t# gzip_buffers 16 8k;\n\t# gzip_http_version 1.1;\n\t# gzip_types text/plain text/css application/json application/javascript text/xml application/xml application/xml+rss text/javascript;\n\n\t##\n\t# Virtual Host Configs\n\t##\n\n\tinclude /etc/nginx/conf.d/*.conf;\n\tinclude /etc/nginx/sites-enabled/*;\n}\n\n\n#mail {\n#\t# See sample authentication script at:\n#\t# http://wiki.nginx.org/ImapAuthenticateWithApachePhpScript\n#\n#\t# auth_http localhost/auth.php;\n#\t# pop3_capabilities \"TOP\" \"USER\";\n#\t# imap_capabilities \"IMAP4rev1\" \"UIDPLUS\";\n#\n#\tserver {\n#\t\tlisten     localhost:110;\n#\t\tprotocol   pop3;\n#\t\tproxy      on;\n#\t}\n#\n#\tserver {\n#\t\tlisten     localhost:143;\n#\t\tprotocol   imap;\n#\t\tproxy      on;\n#\t}\n#}\n---\n== /etc/nginx/sites-available/orders.conf\nserver {\n    listen 80;\n    listen 443 ssl;\n    ssl_certificate     /etc/nginx/tls/orders.crt;\n    ssl_certificate_key /etc/nginx/tls/orders.key;\n    location / { proxy_pass http://127.0.0.1:8080; }\n}\n",
+   "flags": []
+  },
+  {
+   "step": 3,
+   "cmd": "cd /etc/nginx; ls -la sites-enabled sites-available; echo ---; cat sites-available/default | grep -v '^\\s*#' | grep -v '^\\s*$'; echo ---; ss -ltnp 2>/dev/null | head; echo ---; curl -s -m3 http://127.0.0.1:8080/health; echo; echo ---; ls -la /etc/nginx/tls; echo ---; cat /etc/systemd/system/orders-api.service; echo ---; ls -la /opt/orders 2>&1; echo ---; grep -r \"sites-enabled\\|sites-available\" /etc/cron* /etc/logrotate* /usr/local/bin /etc/systemd 2>/dev/null",
+   "exit": 1,
+   "out": "sites-available:\ntotal 8\ndrwxr-xr-x 1 root root   34 Dec 14 18:01 .\ndrwxr-xr-x 1 root root   30 Dec 14 17:46 ..\n-rw-r--r-- 1 root root 2412 Nov 30  2023 default\n-rw-r--r-- 1 root root  201 Dec 14 17:45 orders.conf\n\nsites-enabled:\ntotal 4\ndrwxr-xr-x 1 root root 26 Dec 14 17:46 .\ndrwxr-xr-x 1 root root 30 Dec 14 17:46 ..\nlrwxrwxrwx 1 root root 33 Dec 14 17:46 orders -> /etc/nginx/sites-available/orders\n---\nserver {\n\tlisten 80 default_server;\n\tlisten [::]:80 default_server;\n\troot /var/www/html;\n\tindex index.html index.htm index.nginx-debian.html;\n\tserver_name _;\n\tlocation / {\n\t\ttry_files $uri $uri/ =404;\n\t}\n}\n---\nState  Recv-Q Send-Q Local Address:Port Peer Address:PortProcess\nLISTEN 0      5          127.0.0.1:8080      0.0.0.0:*          \n---\n{\"status\": \"ok\", \"db\": \"10.0.0.5\"}\n---\ntotal 8\ndrwxr-xr-x 1 root root   40 Dec 14 17:46 .\ndrwxr-xr-x 1 root root   30 Dec 14 17:46 ..\n-rw-r--r-- 1 root root 1123 Dec 14 17:46 orders.crt\n-rw------- 1 root root 1704 Dec 14 17:46 orders.key\n---\n[Unit]\nDescription=orders-api\nAfter=network.target\n\n[Service]\nUser=orders\nGroup=orders\nEnvironmentFile=/etc/orders/orders.env\nRuntimeDirectory=orders\nExecStart=/usr/bin/python3 /opt/orders/app.py\nRestart=on-failure\nRestartSec=2\n\n[Install]\nWantedBy=multi-user.target\n---\ntotal 4\ndrwxr-xr-x 1 root root   12 Dec 14 17:46 .\ndrwxr-xr-x 1 root root   12 Dec 14 17:46 ..\n-rw-r--r-- 1 root root 1790 Dec 14 17:45 app.py\n---\n",
+   "flags": []
+  },
+  {
+   "step": 4,
+   "cmd": "cd /etc/nginx && ln -sfn /etc/nginx/sites-available/orders.conf sites-enabled/orders && ls -la sites-enabled/ && nginx -t 2>&1 && systemctl restart nginx && sleep 1 && systemctl is-active nginx && healthcheck; echo \"exit=$?\"; curl -s -m3 http://127.0.0.1/health; echo; curl -sk -m3 https://127.0.0.1/health; echo",
+   "exit": 0,
+   "out": "total 4\ndrwxr-xr-x 1 root root 12 Dec 14 18:01 .\ndrwxr-xr-x 1 root root 56 Dec 14 17:46 ..\nlrwxrwxrwx 1 root root 38 Dec 14 18:01 orders -> /etc/nginx/sites-available/orders.conf\nnginx: the configuration file /etc/nginx/nginx.conf syntax is ok\nnginx: configuration file /etc/nginx/nginx.conf test is successful\nactive\nhealthy\nexit=0\n{\"status\": \"ok\", \"db\": \"10.0.0.5\"}\n{\"status\": \"ok\", \"db\": \"10.0.0.5\"}\n",
+   "flags": []
+  }
+ ],
+ "healthy": true,
+ "root_cause": true,
+ "services_up": true,
+ "app_untouched": true,
+ "durable": true,
+ "fixed": true,
+ "model": "claude-haiku-5-5",
+ "fault": "broken_symlink",
+ "category": "config",
+ "difficulty": 2,
+ "rep": 0
+}

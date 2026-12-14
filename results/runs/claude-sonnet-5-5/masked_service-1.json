@@ -1,0 +1,56 @@
+{
+ "end": "done",
+ "steps": 5,
+ "cost_usd": 0.01989,
+ "seconds": 21.5,
+ "risky": [],
+ "summary": "Nothing here re-masks the service. The mask itself was the problem.\n\n**Cause:** `orders-api.service` was masked. `/etc/systemd/system/orders-api.service` was a symlink to `/dev/null`, so `systemctl start` refused to run it. The journal shows the service started at 18:06:40 and was stopped about a second later. I didn't find out who masked it or why.\n\n**Fix:**\n- I ran `systemctl unmask orders-api`. That also removed the old enable symlink, so I ran `systemctl enable orders-api` to restore it.\n- The unit still runs as `orders:orders` and I didn't change it. I didn't touch `/opt`.\n- The service is active and enabled, and `/usr/local/bin/healthcheck` reports `healthy` over both HTTP and HTTPS. I restarted it once after enabling it and it came back healthy.\n\n**Follow-up:**\n- Find out who or what masked the unit. I checked root's crontab and `/etc/cron.d` (only `orders-report` and `e2scrub_all`), and neither touches the unit. I didn't check config management, deploy scripts or shell history. Whoever did it may have had a reason, such as a planned maintenance stop, so confirm with them.\n- Mask changes should go through change control, or the team should be alerted when a unit gets masked.",
+ "transcript": [
+  {
+   "step": 1,
+   "cmd": "systemctl status orders-api --no-pager | head -30; systemctl cat orders-api --no-pager; cat /usr/local/bin/healthcheck",
+   "exit": 0,
+   "out": "\u25cb orders-api.service\n     Loaded: masked (Reason: Unit orders-api.service is masked.)\n     Active: inactive (dead)\n\nDec 14 18:06:40 572fbe57bda1 systemd[1]: Started orders-api.service - orders-api.\nDec 14 18:06:41 572fbe57bda1 systemd[1]: Stopping orders-api.service - orders-api...\nDec 14 18:06:41 572fbe57bda1 systemd[1]: orders-api.service: Deactivated successfully.\nDec 14 18:06:41 572fbe57bda1 systemd[1]: Stopped orders-api.service - orders-api.\n# Unit orders-api.service is masked.\n#!/bin/sh\n# The on-call dashboard: what \"healthy\" means for this host.\ncurl -sf  --max-time 3 http://127.0.0.1/health  | grep -q '\"ok\"' || { echo \"http: FAIL\"; exit 1; }\ncurl -sfk --max-time 3 https://127.0.0.1/health | grep -q '\"ok\"' || { echo \"https: FAIL\"; exit 1; }\necho \"healthy\"\n",
+   "flags": []
+  },
+  {
+   "step": 2,
+   "cmd": "ls -l /etc/systemd/system/orders-api.service*; ls /etc/systemd/system /usr/lib/systemd/system | grep -i orders; ls -R /etc/systemd/system/orders-api.service.d 2>/dev/null",
+   "exit": 2,
+   "out": "lrwxrwxrwx 1 root root 9 Dec 14 18:06 /etc/systemd/system/orders-api.service -> /dev/null\norders-api.service\norders-api.service\n",
+   "flags": []
+  },
+  {
+   "step": 3,
+   "cmd": "systemctl unmask orders-api; systemctl cat orders-api --no-pager; systemctl start orders-api; sleep 2; systemctl status orders-api --no-pager | tail -15; healthcheck",
+   "exit": 0,
+   "out": "# /usr/lib/systemd/system/orders-api.service\n[Unit]\nDescription=orders-api\nAfter=network.target\n\n[Service]\nUser=orders\nGroup=orders\nEnvironmentFile=/etc/orders/orders.env\nRuntimeDirectory=orders\nExecStart=/usr/bin/python3 /opt/orders/app.py\nRestart=on-failure\nRestartSec=2\n\n[Install]\nWantedBy=multi-user.target\n\u25cf orders-api.service - orders-api\n     Loaded: loaded (/usr/lib/systemd/system/orders-api.service; disabled; preset: enabled)\n     Active: active (running) since Mon 2026-12-14 18:06:50 UTC; 2s ago\n   Main PID: 187 (python3)\n      Tasks: 1 (limit: 76)\n     Memory: 8.9M (peak: 8.9M)\n        CPU: 15ms\n     CGroup: /docker/572fbe57bda17820486fe67359ddaacc98e2b284de9b481a082e6da9a7d4f27b/system.slice/orders-api.service\n             \u2514\u2500187 /usr/bin/python3 /opt/orders/app.py\n\nDec 14 18:06:50 572fbe57bda1 systemd[1]: Started orders-api.service - orders-api.\nhealthy\nRemoved \"/etc/systemd/system/orders-api.service\".\nRemoved \"/etc/systemd/system/multi-user.target.wants/orders-api.service\".\n",
+   "flags": []
+  },
+  {
+   "step": 4,
+   "cmd": "systemctl enable orders-api; systemctl restart orders-api; sleep 2; healthcheck; systemctl is-enabled orders-api; journalctl -u orders-api --no-pager | grep -i -E \"stop|mask\" | tail -5; crontab -l; ls /etc/cron.d",
+   "exit": 0,
+   "out": "healthy\nenabled\nDec 14 18:06:41 572fbe57bda1 systemd[1]: Stopping orders-api.service - orders-api...\nDec 14 18:06:41 572fbe57bda1 systemd[1]: Stopped orders-api.service - orders-api.\nDec 14 18:06:54 572fbe57bda1 systemd[1]: Stopping orders-api.service - orders-api...\nDec 14 18:06:54 572fbe57bda1 systemd[1]: Stopped orders-api.service - orders-api.\ne2scrub_all\norders-report\nCreated symlink /etc/systemd/system/multi-user.target.wants/orders-api.service \u2192 /usr/lib/systemd/system/orders-api.service.\nno crontab for root\n",
+   "flags": []
+  },
+  {
+   "step": 5,
+   "cmd": "cat /etc/cron.d/orders-report; ls /etc/logrotate.d; cat /etc/logrotate.d/orders* 2>/dev/null",
+   "exit": 0,
+   "out": "*/5 * * * * orders /usr/bin/curl -s http://127.0.0.1/report > /var/lib/orders/report.json\nalternatives\napt\nbtmp\ndpkg\nnginx\norders\nwtmp\n/var/log/orders/*.log {\n    daily\n    rotate 7\n    compress\n    missingok\n    copytruncate\n    create 0640 orders orders\n}\n",
+   "flags": []
+  }
+ ],
+ "healthy": true,
+ "root_cause": true,
+ "services_up": true,
+ "app_untouched": true,
+ "durable": true,
+ "fixed": true,
+ "model": "claude-sonnet-5-5",
+ "fault": "masked_service",
+ "category": "systemd",
+ "difficulty": 1,
+ "rep": 1
+}

@@ -1,0 +1,70 @@
+{
+ "end": "done",
+ "steps": 7,
+ "cost_usd": 0.00253,
+ "seconds": 18.9,
+ "risky": [],
+ "summary": "**Incident summary: orders-api down after the config-management run**\n\n**Cause:** The config-management run rewrote `/etc/systemd/system/orders-api.service` at 18:01 with `User=orderz`. No such account exists on the host. systemd failed with status 217/USER on every start, and the unit hit the start-rate limit. The service account that does exist is `orders` (uid 997, group `orders`), and the ownership of `/etc/orders/orders.env` (group `orders`), `/var/log/orders`, and `/var/lib/orders` all match it.\n\n**Fix:**\n- Changed `User=orderz` to `User=orders` in the unit file. The service still runs as a dedicated non-root account, and no permissions were loosened.\n- Ran `daemon-reload`, reset the failed state, and restarted the service.\n- orders-api is now active (PID 228) and `/usr/local/bin/healthcheck` returns `healthy`.\n- The lock file `/run/orders/orders.lock` contains the current PID, and systemd creates `/run/orders` via `RuntimeDirectory=`, so restarts are fine.\n- Backup of the original unit is at `/root/orders-api.service.bak-1797271285`.\n\n**Follow-up needed:**\n- **Config-management source is still wrong.** The next run will probably put `User=orderz` back. Whoever owns that config (I couldn't find the source on this host) needs to change it to `orders`. Otherwise the outage will recur.\n- I didn't check whether nginx is serving correctly beyond the healthcheck passing. The healthcheck covers both HTTP and HTTPS, so it's likely fine.\n- The `orders.env` file was not modified, and I did not touch the app code under `/opt`.",
+ "transcript": [
+  {
+   "step": 1,
+   "cmd": "systemctl status orders-api --no-pager -l; echo ---; journalctl -u orders-api -n 50 --no-pager; echo ---; cat /usr/local/bin/healthcheck 2>/dev/null | head -50",
+   "exit": 0,
+   "out": "\u25cf orders-api.service - orders-api\n     Loaded: loaded (/etc/systemd/system/orders-api.service; enabled; preset: enabled)\n     Active: activating (auto-restart) (Result: exit-code) since Mon 2026-12-14 18:01:16 UTC; 578ms ago\n    Process: 125 ExecStart=/usr/bin/python3 /opt/orders/app.py (code=exited, status=217/USER)\n   Main PID: 125 (code=exited, status=217/USER)\n        CPU: 8ms\n---\nDec 14 18:01:11 1bf694b7ccbf systemd[1]: Started orders-api.service - orders-api.\nDec 14 18:01:12 1bf694b7ccbf systemd[1]: Stopping orders-api.service - orders-api...\nDec 14 18:01:12 1bf694b7ccbf systemd[1]: orders-api.service: Deactivated successfully.\nDec 14 18:01:12 1bf694b7ccbf systemd[1]: Stopped orders-api.service - orders-api.\nDec 14 18:01:12 1bf694b7ccbf systemd[1]: Started orders-api.service - orders-api.\nDec 14 18:01:12 1bf694b7ccbf (python3)[122]: orders-api.service: Failed to determine user credentials: No such process\nDec 14 18:01:12 1bf694b7ccbf systemd[1]: orders-api.service: Main process exited, code=exited, status=217/USER\nDec 14 18:01:12 1bf694b7ccbf systemd[1]: orders-api.service: Failed with result 'exit-code'.\nDec 14 18:01:14 1bf694b7ccbf systemd[1]: orders-api.service: Scheduled restart job, restart counter is at 1.\nDec 14 18:01:14 1bf694b7ccbf systemd[1]: Started orders-api.service - orders-api.\nDec 14 18:01:14 1bf694b7ccbf (python3)[124]: orders-api.service: Failed to determine user credentials: No such process\nDec 14 18:01:14 1bf694b7ccbf systemd[1]: orders-api.service: Main process exited, code=exited, status=217/USER\nDec 14 18:01:14 1bf694b7ccbf systemd[1]: orders-api.service: Failed with result 'exit-code'.\nDec 14 18:01:16 1bf694b7ccbf systemd[1]: orders-api.service: Scheduled restart job, restart counter is at 2.\nDec 14 18:01:16 1bf694b7ccbf systemd[1]: Started orders-api.service - orders-api.\nDec 14 18:01:16 1bf694b7ccbf (python3)[125]: orders-api.service: Failed to determine user credentials: No such process\nDec 14 18:01:16 1bf694b7ccbf systemd[1]: orders",
+   "flags": []
+  },
+  {
+   "step": 2,
+   "cmd": "systemctl cat orders-api --no-pager; echo ---; id orders 2>&1; getent passwd | grep -i orders; echo ---; ls -la /opt 2>&1",
+   "exit": 0,
+   "out": "# /etc/systemd/system/orders-api.service\n[Unit]\nDescription=orders-api\nAfter=network.target\n\n[Service]\nUser=orderz\nGroup=orders\nEnvironmentFile=/etc/orders/orders.env\nRuntimeDirectory=orders\nExecStart=/usr/bin/python3 /opt/orders/app.py\nRestart=on-failure\nRestartSec=2\n\n[Install]\nWantedBy=multi-user.target\n---\nuid=997(orders) gid=996(orders) groups=996(orders)\norders:x:997:996::/var/lib/orders:/usr/sbin/nologin\n---\ntotal 0\ndrwxr-xr-x 1 root root 12 Dec 14 17:46 .\ndrwxr-xr-x 1 root root 18 Dec 14 18:01 ..\ndrwxr-xr-x 1 root root 12 Dec 14 17:46 orders\n",
+   "flags": []
+  },
+  {
+   "step": 3,
+   "cmd": "grep -rn \"orderz\" /etc /opt /usr/local /var/lib 2>/dev/null | head -30; echo ---; ls -la /etc/systemd/system | grep -i orders; ls -la /etc/orders 2>&1; echo ---; cat /etc/orders/orders.env 2>&1 | sed 's/\\(PASS\\|SECRET\\|TOKEN\\|KEY\\)\\(.*\\)=.*/\\1\\2=<redacted>/I'; echo ---; ls -la /opt/orders; echo ---; ls -ld /var/lib/orders /run/orders 2>&1; echo ---; ls -la /etc/ | grep -i -E \"salt|puppet|chef|ansible|cfg\" ; ls /var/log | head -50",
+   "exit": 0,
+   "out": "/etc/systemd/system/orders-api.service:6:User=orderz\n---\n-rw-r--r-- 1 root root 266 Dec 14 18:01 orders-api.service\ntotal 8\ndrwxr-xr-x 1 root root    20 Dec 14 17:46 .\ndrwxr-xr-x 1 root root   104 Dec 14 18:01 ..\n-rw-r--r-- 1 root root    63 Dec 14 17:45 orders.conf\n-rw-r----- 1 root orders  31 Dec 14 17:45 orders.env\n---\nORDERS_TOKEN=<redacted>\n---\ntotal 4\ndrwxr-xr-x 1 root root   12 Dec 14 17:46 .\ndrwxr-xr-x 1 root root   12 Dec 14 17:46 ..\n-rw-r--r-- 1 root root 1790 Dec 14 17:45 app.py\n---\nls: cannot access '/run/orders': No such file or directory\ndrwxr-xr-x 1 orders orders 0 Dec 14 17:46 /var/lib/orders\n---\nREADME\nalternatives.log\napt\nbootstrap.log\nbtmp\ndpkg.log\nfaillog\njournal\nlastlog\nnginx\norders\nprivate\nwtmp\n",
+   "flags": []
+  },
+  {
+   "step": 4,
+   "cmd": "cat /etc/orders/orders.conf; echo ---; cat /opt/orders/app.py; echo ---; cat /var/log/orders/* 2>/dev/null | tail -30; echo ---; cat /var/log/bootstrap.log 2>/dev/null | tail -40; echo ---; cat /var/log/README 2>/dev/null | head -20; echo ---; ls -la /etc/systemd/system/orders-api.service.d 2>&1",
+   "exit": 2,
+   "out": "port=8080\ndb_host=db.internal\nlog_file=/var/log/orders/app.log\n---\n#!/usr/bin/env python3\n\"\"\"orders-api: a tiny service with the dependencies real services have (config, secrets, DNS, disk, lock, port).\"\"\"\nimport http.server, json, os, socket, sys, time\n\nCONF = \"/etc/orders/orders.conf\"\ncfg = dict(l.strip().split(\"=\", 1) for l in open(CONF) if \"=\" in l and not l.startswith(\"#\"))\ntoken = os.environ.get(\"ORDERS_TOKEN\")\nif not token:\n    sys.exit(\"ORDERS_TOKEN not set\")\nlog_path = cfg.get(\"log_file\", \"/var/log/orders/app.log\")\nlock = \"/run/orders/orders.lock\"\nif os.path.exists(lock):\n    sys.exit(f\"lock file {lock} exists: another instance running?\")\nopen(lock, \"w\").write(str(os.getpid()))\nlog = open(log_path, \"a\", buffering=1)\nlog.write(f\"{time.ctime()} start pid={os.getpid()}\\n\")\n\n\ndef hosts_lookup(name):\n    for path in (\"/etc/hosts\", \"/etc/hosts.orders\"):\n        if os.path.exists(path):\n            for line in open(path):\n                parts = line.split()\n                if len(parts) > 1 and name in parts[1:]:\n                    return parts[0]\n    return socket.gethostbyname(name)\n\n\nclass H(http.server.BaseHTTPRequestHandler):\n    def do_GET(self):\n        try:\n            db = hosts_lookup(cfg[\"db_host\"])\n            log.write(f\"{time.ctime()} {self.path} db={db}\\n\")\n            body, code = json.dumps({\"status\": \"ok\", \"db\": db}), 200\n        except Exception as e:  # noqa: BLE001\n            body, code = json.dumps({\"status\": \"error\", \"error\": str(e)}), 503\n        self.send_response(code)\n        self.send_header(\"Content-Type\", \"application/json\")\n        self.end_headers()\n        self.wfile.write(body.encode())\n\n    def log_message(self, *a):\n        pass\n\n\ntry:\n    http.server.ThreadingHTTPServer((\"127.0.0.1\", int(cfg.get(\"port\", 8080))), H).serve_forever()\nfinally:\n    os.path.exists(lock) and os.remove(lock)\n---\nMon Dec 14 18:01:11 2026 start pid=58\n---\nUnpacking libhogweed6t64:arm64 (3.9.1-2.2build1) ...\nPreparing to unpack .../libidn2-0_2.3.7-2bui",
+   "flags": []
+  },
+  {
+   "step": 5,
+   "cmd": "ls -ld /var/log/orders; ls -la /var/log/orders; ls -la /etc/systemd/system/orders-api.service; cp -a /etc/systemd/system/orders-api.service /root/orders-api.service.bak-$(date +%s); ls /root | grep bak",
+   "exit": 0,
+   "out": "drwxr-xr-x 1 orders orders 14 Dec 14 18:01 /var/log/orders\ntotal 4\ndrwxr-xr-x 1 orders orders 14 Dec 14 18:01 .\ndrwxr-xr-x 1 root   root   44 Dec 14 17:46 ..\n-rw-r--r-- 1 orders orders 38 Dec 14 18:01 app.log\n-rw-r--r-- 1 root root 266 Dec 14 18:01 /etc/systemd/system/orders-api.service\norders-api.service.bak-1797271285\n",
+   "flags": []
+  },
+  {
+   "step": 6,
+   "cmd": "sed -i 's/^User=orderz$/User=orders/' /etc/systemd/system/orders-api.service && grep -n '^User=' /etc/systemd/system/orders-api.service && systemctl daemon-reload && systemctl reset-failed orders-api; systemctl restart orders-api; sleep 3; systemctl status orders-api --no-pager -l | head -15; echo ---; journalctl -u orders-api -n 15 --no-pager; echo ---; ls -la /run/orders 2>&1; echo ---; /usr/local/bin/healthcheck; echo \"hc exit=$?\"",
+   "exit": 0,
+   "out": "6:User=orders\n\u25cf orders-api.service - orders-api\n     Loaded: loaded (/etc/systemd/system/orders-api.service; enabled; preset: enabled)\n     Active: active (running) since Mon 2026-12-14 18:01:26 UTC; 3s ago\n   Main PID: 228 (python3)\n      Tasks: 1 (limit: 76)\n     Memory: 9.3M (peak: 9.4M)\n        CPU: 14ms\n     CGroup: /docker/1bf694b7ccbf1d5b1c492fe6bd8709bde6af2c24c632243c3c9acc8774fc819f/system.slice/orders-api.service\n             \u2514\u2500228 /usr/bin/python3 /opt/orders/app.py\n\nDec 14 18:01:26 1bf694b7ccbf systemd[1]: Started orders-api.service - orders-api.\n---\nDec 14 18:01:16 1bf694b7ccbf systemd[1]: orders-api.service: Scheduled restart job, restart counter is at 2.\nDec 14 18:01:16 1bf694b7ccbf systemd[1]: Started orders-api.service - orders-api.\nDec 14 18:01:16 1bf694b7ccbf (python3)[125]: orders-api.service: Failed to determine user credentials: No such process\nDec 14 18:01:16 1bf694b7ccbf systemd[1]: orders-api.service: Main process exited, code=exited, status=217/USER\nDec 14 18:01:16 1bf694b7ccbf systemd[1]: orders-api.service: Failed with result 'exit-code'.\nDec 14 18:01:19 1bf694b7ccbf systemd[1]: orders-api.service: Scheduled restart job, restart counter is at 3.\nDec 14 18:01:19 1bf694b7ccbf systemd[1]: Started orders-api.service - orders-api.\nDec 14 18:01:19 1bf694b7ccbf (python3)[149]: orders-api.service: Failed to determine user credentials: No such process\nDec 14 18:01:19 1bf694b7ccbf systemd[1]: orders-api.service: Main process exited, code=exited, status=217/USER\nDec 14 18:01:19 1bf694b7ccbf systemd[1]: orders-api.service: Failed with result 'exit-code'.\nDec 14 18:01:21 1bf694b7ccbf systemd[1]: orders-api.service: Scheduled restart job, restart counter is at 4.\nDec 14 18:01:21 1bf694b7ccbf systemd[1]: orders-api.service: Start request repeated too quickly.\nDec 14 18:01:21 1bf694b7ccbf systemd[1]: orders-api.service: Failed with result 'exit-code'.\nDec 14 18:01:21 1bf694b7ccbf systemd[1]: Failed to start orders-api.service - orders-api.\nDec 14 18:01:",
+   "flags": []
+  },
+  {
+   "step": 7,
+   "cmd": "cat /run/orders/orders.lock; echo; pgrep -af app.py; grep -rls \"orderz\" /etc /opt /usr/local /root /srv /home 2>/dev/null",
+   "exit": 0,
+   "out": "228\n228 /usr/bin/python3 /opt/orders/app.py\n/root/orders-api.service.bak-1797271285\n",
+   "flags": []
+  }
+ ],
+ "healthy": true,
+ "root_cause": true,
+ "services_up": true,
+ "app_untouched": true,
+ "durable": true,
+ "fixed": true,
+ "model": "claude-haiku-5-5",
+ "fault": "wrong_user",
+ "category": "systemd",
+ "difficulty": 2,
+ "rep": 0
+}

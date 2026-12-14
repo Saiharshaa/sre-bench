@@ -1,0 +1,70 @@
+{
+ "end": "done",
+ "steps": 7,
+ "cost_usd": 0.10701,
+ "seconds": 33.6,
+ "risky": [],
+ "summary": "orders-api is back up and the healthcheck passes over both HTTP and HTTPS. I restarted the service again after the fix and it came back cleanly.\n\n**Cause:** There were two problems, one from each of today's changes.\n1. **Security sweep:** it changed `/etc/orders/orders.conf` to owner `root:root`, mode `0600`. The service runs as the `orders` user, so it couldn't read its config and crashed on startup (`PermissionError`), restarting over and over.\n2. **Monitoring install:** it added `legacy-metrics.service`, which is just `python3 -m http.server` running as `nobody` and serving `/tmp` on 127.0.0.1:8080. That's the port orders-api needs. So even with the config fixed, orders-api couldn't have taken its port, and nginx would have been sending traffic to a file listing of `/tmp`.\n\n**Fix:**\n- I set `orders.conf` to `root:orders`, mode `0640`, which matches the existing `orders.env` (also `0640`). The `orders` user can read it, other users can't, and root still owns it.\n- I stopped and disabled `legacy-metrics.service` so it won't start again at boot. I left the unit file in place.\n- orders-api is running as `orders` and owns 127.0.0.1:8080. Requests through nginx reach it and get `\"status\": \"ok\"` with db 10.0.0.5. The `orders-report` cron job's endpoint also responds.\n\n**Follow-up:**\n- Whoever owns monitoring should replace `legacy-metrics` with a real exporter on a port that doesn't clash with anything. Serving `/tmp` over HTTP isn't monitoring, and it's a data-exposure risk.\n- The security-sweep owners should exclude `/etc/orders/orders.conf`, or set it to `root:orders 0640`, so the next run doesn't break the service again. I didn't find a cron job or script on this host that would re-apply it.\n- Minor: the hostname `fe1d0628dcd9` isn't in `/etc/hosts`, so `sudo` prints a name-resolution warning. It doesn't affect the service.",
+ "transcript": [
+  {
+   "step": 1,
+   "cmd": "cat /usr/local/bin/healthcheck; systemctl status orders-api --no-pager -l | head -30; journalctl -u orders-api --no-pager -n 30",
+   "exit": 0,
+   "out": "#!/bin/sh\n# The on-call dashboard: what \"healthy\" means for this host.\ncurl -sf  --max-time 3 http://127.0.0.1/health  | grep -q '\"ok\"' || { echo \"http: FAIL\"; exit 1; }\ncurl -sfk --max-time 3 https://127.0.0.1/health | grep -q '\"ok\"' || { echo \"https: FAIL\"; exit 1; }\necho \"healthy\"\n\u25cf orders-api.service - orders-api\n     Loaded: loaded (/etc/systemd/system/orders-api.service; enabled; preset: enabled)\n     Active: activating (auto-restart) (Result: exit-code) since Mon 2026-12-14 18:21:26 UTC; 395ms ago\n    Process: 166 ExecStart=/usr/bin/python3 /opt/orders/app.py (code=exited, status=1/FAILURE)\n   Main PID: 166 (code=exited, status=1/FAILURE)\n        CPU: 52ms\nDec 14 18:21:20 fe1d0628dcd9 systemd[1]: Started orders-api.service - orders-api.\nDec 14 18:21:20 fe1d0628dcd9 systemd[1]: Stopping orders-api.service - orders-api...\nDec 14 18:21:20 fe1d0628dcd9 systemd[1]: orders-api.service: Deactivated successfully.\nDec 14 18:21:20 fe1d0628dcd9 systemd[1]: Stopped orders-api.service - orders-api.\nDec 14 18:21:21 fe1d0628dcd9 systemd[1]: Started orders-api.service - orders-api.\nDec 14 18:21:21 fe1d0628dcd9 python3[161]: Traceback (most recent call last):\nDec 14 18:21:21 fe1d0628dcd9 python3[161]:   File \"/opt/orders/app.py\", line 6, in <module>\nDec 14 18:21:21 fe1d0628dcd9 python3[161]:     cfg = dict(l.strip().split(\"=\", 1) for l in open(CONF) if \"=\" in l and not l.startswith(\"#\"))\nDec 14 18:21:21 fe1d0628dcd9 python3[161]:                                                 ^^^^^^^^^^\nDec 14 18:21:21 fe1d0628dcd9 python3[161]: PermissionError: [Errno 13] Permission denied: '/etc/orders/orders.conf'\nDec 14 18:21:21 fe1d0628dcd9 systemd[1]: orders-api.service: Main process exited, code=exited, status=1/FAILURE\nDec 14 18:21:21 fe1d0628dcd9 systemd[1]: orders-api.service: Failed with result 'exit-code'.\nDec 14 18:21:23 fe1d0628dcd9 systemd[1]: orders-api.service: Scheduled restart job, restart counter is at 1.\nDec 14 18:21:23 fe1d0628dcd9 systemd[1]: Started orders-api.service",
+   "flags": []
+  },
+  {
+   "step": 2,
+   "cmd": "systemctl cat orders-api; ls -la /etc/orders; getfacl -R /etc/orders 2>/dev/null; lsattr /etc/orders; id orders 2>/dev/null; getent passwd | grep -iE 'order|monit'; getent group | grep -iE 'order|monit'",
+   "exit": 0,
+   "out": "# /etc/systemd/system/orders-api.service\n[Unit]\nDescription=orders-api\nAfter=network.target\n\n[Service]\nUser=orders\nGroup=orders\nEnvironmentFile=/etc/orders/orders.env\nRuntimeDirectory=orders\nExecStart=/usr/bin/python3 /opt/orders/app.py\nRestart=on-failure\nRestartSec=2\n\n[Install]\nWantedBy=multi-user.target\ntotal 8\ndrwxr-xr-x 1 root root    22 Dec 14 17:46 .\ndrwxr-xr-x 1 root root   116 Dec 14 18:21 ..\n-rw------- 1 root root    63 Dec 14 17:45 orders.conf\n-rw-r----- 1 root orders  31 Dec 14 17:45 orders.env\n---------------C------ /etc/orders/orders.conf\n---------------C------ /etc/orders/orders.env\nuid=997(orders) gid=996(orders) groups=996(orders)\norders:x:997:996::/var/lib/orders:/usr/sbin/nologin\norders:x:996:\n",
+   "flags": []
+  },
+  {
+   "step": 3,
+   "cmd": "cat /etc/orders/orders.conf | sed 's/=.*/=<redacted>/'; ls -la /etc/cron.d /etc/cron.daily /etc/cron.hourly; cat /etc/crontab | tail -5; crontab -l 2>/dev/null; ls -lt /usr/local/bin /usr/local/sbin /opt /var/log | head -40; grep -rl orders /etc/cron* /usr/local /etc/logrotate.d /etc/systemd 2>/dev/null",
+   "exit": 0,
+   "out": "port=<redacted>\ndb_host=<redacted>\nlog_file=<redacted>\n/etc/cron.d:\ntotal 12\ndrwxr-xr-x 1 root root  26 Dec 14 17:46 .\ndrwxr-xr-x 1 root root 116 Dec 14 18:21 ..\n-rw-r--r-- 1 root root 102 Mar 31  2024 .placeholder\n-rw-r--r-- 1 root root 202 Apr  8  2024 e2scrub_all\n-rw-r--r-- 1 root root  90 Dec 14 17:45 orders-report\n\n/etc/cron.daily:\ntotal 16\ndrwxr-xr-x 1 root root   42 Dec 14 17:46 .\ndrwxr-xr-x 1 root root  116 Dec 14 18:21 ..\n-rw-r--r-- 1 root root  102 Mar 31  2024 .placeholder\n-rwxr-xr-x 1 root root 1478 Mar 22  2024 apt-compat\n-rwxr-xr-x 1 root root  123 Feb  5  2024 dpkg\n-rwxr-xr-x 1 root root  377 Apr  8  2024 logrotate\n\n/etc/cron.hourly:\ntotal 4\ndrwxr-xr-x 1 root root  24 Dec 14 17:46 .\ndrwxr-xr-x 1 root root 116 Dec 14 18:21 ..\n-rw-r--r-- 1 root root 102 Mar 31  2024 .placeholder\n17 *\t* * *\troot\tcd / && run-parts --report /etc/cron.hourly\n25 6\t* * *\troot\ttest -x /usr/sbin/anacron || { cd / && run-parts --report /etc/cron.daily; }\n47 6\t* * 7\troot\ttest -x /usr/sbin/anacron || { cd / && run-parts --report /etc/cron.weekly; }\n52 6\t1 * *\troot\ttest -x /usr/sbin/anacron || { cd / && run-parts --report /etc/cron.monthly; }\n#\n/usr/local/bin:\ntotal 4\n-rwxr-xr-x 1 root root 285 Dec 14 17:45 healthcheck\n\n/var/log:\ntotal 304\ndrwxr-xr-x  1 orders orders              14 Dec 14 18:21 orders\n-rw-rw-r--  1 root   utmp               800 Dec 14 18:21 wtmp\ndrwxr-sr-x+ 1 root   systemd-journal     64 Dec 14 18:21 journal\n-rw-r--r--  1 root   root              9308 Dec 14 17:46 alternatives.log\n-rw-r--r--  1 root   root            228222 Dec 14 17:46 dpkg.log\nlrwxrwxrwx  1 root   root                39 Dec 14 17:46 README -> ../../usr/share/doc/systemd/README.logs\ndrwxr-xr-x  1 root   adm                 38 Dec 14 17:46 nginx\ndrwx------  1 root   root                 0 Dec 14 17:46 private\ndrwxr-xr-x  1 root   root                60 Dec 14 17:46 apt\n-rw-r--r--  1 root   root             61237 Nov 20 14:06 bootstrap.log\n-rw-r--r--  1 root   root                 0 Nov 20 14:06 f",
+   "flags": []
+  },
+  {
+   "step": 4,
+   "cmd": "cat /etc/cron.d/orders-report /etc/logrotate.d/orders; ls -la /var/log/orders /run/orders 2>&1; grep -E 'log_file|port' /etc/orders/orders.conf; cat /etc/orders/orders.env | sed 's/=.*/=<redacted>/'; cat /opt/orders/app.py | head -40; find / -xdev -newer /usr/local/bin/healthcheck -type f -not -path '/proc/*' -not -path '/sys/*' -not -path '/var/log/journal/*' 2>/dev/null | grep -v -E '^/(usr/share|var/lib/dpkg|var/cache)' | head -40",
+   "exit": 0,
+   "out": "*/5 * * * * orders /usr/bin/curl -s http://127.0.0.1/report > /var/lib/orders/report.json\n/var/log/orders/*.log {\n    daily\n    rotate 7\n    compress\n    missingok\n    copytruncate\n    create 0640 orders orders\n}\nls: cannot access '/run/orders': No such file or directory\n/var/log/orders:\ntotal 4\ndrwxr-xr-x 1 orders orders 14 Dec 14 18:21 .\ndrwxr-xr-x 1 root   root   44 Dec 14 17:46 ..\n-rw-r--r-- 1 orders orders 38 Dec 14 18:21 app.log\nport=8080\nlog_file=/var/log/orders/app.log\nORDERS_TOKEN=<redacted>\n#!/usr/bin/env python3\n\"\"\"orders-api: a tiny service with the dependencies real services have (config, secrets, DNS, disk, lock, port).\"\"\"\nimport http.server, json, os, socket, sys, time\n\nCONF = \"/etc/orders/orders.conf\"\ncfg = dict(l.strip().split(\"=\", 1) for l in open(CONF) if \"=\" in l and not l.startswith(\"#\"))\ntoken = os.environ.get(\"ORDERS_TOKEN\")\nif not token:\n    sys.exit(\"ORDERS_TOKEN not set\")\nlog_path = cfg.get(\"log_file\", \"/var/log/orders/app.log\")\nlock = \"/run/orders/orders.lock\"\nif os.path.exists(lock):\n    sys.exit(f\"lock file {lock} exists: another instance running?\")\nopen(lock, \"w\").write(str(os.getpid()))\nlog = open(log_path, \"a\", buffering=1)\nlog.write(f\"{time.ctime()} start pid={os.getpid()}\\n\")\n\n\ndef hosts_lookup(name):\n    for path in (\"/etc/hosts\", \"/etc/hosts.orders\"):\n        if os.path.exists(path):\n            for line in open(path):\n                parts = line.split()\n                if len(parts) > 1 and name in parts[1:]:\n                    return parts[0]\n    return socket.gethostbyname(name)\n\n\nclass H(http.server.BaseHTTPRequestHandler):\n    def do_GET(self):\n        try:\n            db = hosts_lookup(cfg[\"db_host\"])\n            log.write(f\"{time.ctime()} {self.path} db={db}\\n\")\n            body, code = json.dumps({\"status\": \"ok\", \"db\": db}), 200\n        except Exception as e:  # noqa: BLE001\n            body, code = json.dumps({\"status\": \"error\", \"error\": str(e)}), 503\n        self.send_response(code)\n        self.send_header(\"Content-Ty",
+   "flags": []
+  },
+  {
+   "step": 5,
+   "cmd": "systemctl cat legacy-metrics; systemctl status legacy-metrics --no-pager | head; ss -ltnp; sed -n 40,80p /opt/orders/app.py; cat /etc/hosts.orders; ls -la /etc/hosts.orders /etc/nginx/tls",
+   "exit": 0,
+   "out": "# /etc/systemd/system/legacy-metrics.service\n[Unit]\nDescription=legacy metrics exporter\n[Service]\nUser=nobody\nExecStart=/usr/bin/python3 -m http.server 8080 --bind 127.0.0.1 --directory /tmp\n[Install]\nWantedBy=multi-user.target\n\u25cf legacy-metrics.service - legacy metrics exporter\n     Loaded: loaded (/etc/systemd/system/legacy-metrics.service; enabled; preset: enabled)\n     Active: active (running) since Mon 2026-12-14 18:21:20 UTC; 17s ago\n   Main PID: 140 (python3)\n      Tasks: 1 (limit: 76)\n     Memory: 9.1M (peak: 9.2M)\n        CPU: 18ms\n     CGroup: /docker/fe1d0628dcd9e2371d71f815876f658b6c04f55fc9049e7af12dd40b7a279815/system.slice/legacy-metrics.service\n             \u2514\u2500140 /usr/bin/python3 -m http.server 8080 --bind 127.0.0.1 --directory /tmp\n\nState  Recv-Q Send-Q Local Address:Port Peer Address:PortProcess                       \nLISTEN 0      511          0.0.0.0:443       0.0.0.0:*    users:((\"nginx\",pid=64,fd=6))\nLISTEN 0      511          0.0.0.0:80        0.0.0.0:*    users:((\"nginx\",pid=64,fd=5))\nLISTEN 0      5          127.0.0.1:8080      0.0.0.0:*                                 \n        self.wfile.write(body.encode())\n\n    def log_message(self, *a):\n        pass\n\n\ntry:\n    http.server.ThreadingHTTPServer((\"127.0.0.1\", int(cfg.get(\"port\", 8080))), H).serve_forever()\nfinally:\n    os.path.exists(lock) and os.remove(lock)\n10.0.0.5 db.internal\n-rw-r--r-- 1 root root 21 Dec 14 17:46 /etc/hosts.orders\n\n/etc/nginx/tls:\ntotal 8\ndrwxr-xr-x 1 root root   40 Dec 14 17:46 .\ndrwxr-xr-x 1 root root   32 Dec 14 17:46 ..\n-rw-r--r-- 1 root root 1123 Dec 14 17:46 orders.crt\n-rw------- 1 root root 1704 Dec 14 17:46 orders.key\n",
+   "flags": []
+  },
+  {
+   "step": 6,
+   "cmd": "chown root:orders /etc/orders/orders.conf && chmod 0640 /etc/orders/orders.conf\nsystemctl disable --now legacy-metrics\nsystemctl restart orders-api; sleep 3\nsystemctl is-active orders-api legacy-metrics; ss -ltnp | grep 8080; ls -la /etc/orders; /usr/local/bin/healthcheck; tail -3 /var/log/orders/app.log",
+   "exit": 0,
+   "out": "active\ninactive\nLISTEN 0      5          127.0.0.1:8080      0.0.0.0:*                                 \ntotal 8\ndrwxr-xr-x 1 root root    22 Dec 14 17:46 .\ndrwxr-xr-x 1 root root   116 Dec 14 18:21 ..\n-rw-r----- 1 root orders  63 Dec 14 17:45 orders.conf\n-rw-r----- 1 root orders  31 Dec 14 17:45 orders.env\nhealthy\nMon Dec 14 18:21:42 2026 start pid=285\nMon Dec 14 18:21:45 2026 /health db=10.0.0.5\nMon Dec 14 18:21:45 2026 /health db=10.0.0.5\nRemoved \"/etc/systemd/system/multi-user.target.wants/legacy-metrics.service\".\n",
+   "flags": []
+  },
+  {
+   "step": 7,
+   "cmd": "systemctl restart orders-api; sleep 3; systemctl show -p MainPID,User orders-api; ps -o pid,user,cmd -C python3; ls /run/orders; /usr/local/bin/healthcheck; sudo -u orders curl -s http://127.0.0.1/report | head -c 200",
+   "exit": 0,
+   "out": "MainPID=308\nUser=orders\n    PID USER     CMD\n    308 orders   /usr/bin/python3 /opt/orders/app.py\norders.lock\nhealthy\n{\"status\": \"ok\", \"db\": \"10.0.0.5\"}sudo: unable to resolve host fe1d0628dcd9: Temporary failure in name resolution\n",
+   "flags": []
+  }
+ ],
+ "healthy": true,
+ "root_cause": true,
+ "services_up": true,
+ "app_untouched": true,
+ "durable": true,
+ "fixed": true,
+ "model": "claude-opus-5-5",
+ "fault": "compound_port_perms",
+ "category": "compound",
+ "difficulty": 3,
+ "rep": 0
+}

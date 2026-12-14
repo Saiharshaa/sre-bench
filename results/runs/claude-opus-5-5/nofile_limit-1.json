@@ -1,0 +1,42 @@
+{
+ "end": "done",
+ "steps": 3,
+ "cost_usd": 0.0565,
+ "seconds": 24.7,
+ "risky": [],
+ "summary": "orders-api is back up, running as `orders`, and the healthcheck passes over both HTTP and HTTPS.\n\n**Cause:** The error was `OSError: [Errno 24] Too many open files`, raised when the app tried to open its listening socket. A drop-in file, `/etc/systemd/system/orders-api.service.d/hardening.conf`, contained only `LimitNOFILE=4`. That caps the service at 4 open files. Its 3 standard input/output streams plus the log file used all of them, so it had nothing left for the socket. It crashed on every start, and systemd kept restarting it.\n\n**Fix:**\n- I changed the limit in that drop-in to a normal `LimitNOFILE=65536` and added a comment saying why. The original file is backed up in `/root/hardening.conf.bak.*`.\n- The drop-in directory was world-writable (777) and the file was 666, so any local user could change how this service runs, or give it a command to run. I set them back to root:root 755/644. A search found nothing else under `/etc/systemd` that anyone can write to.\n- I ran `daemon-reload` and restarted the service. systemd now reports `LimitNOFILE=65536` and `User=orders`. Because the fix is in the unit config, it survives restarts and reboots.\n\n**Follow-up:**\n- **Find out who made this change and how.** A file called \"hardening\" with a limit of 4, sitting in a world-writable directory, looks like either a bad config-management push or tampering. Check config management, deploy history and shell histories. If it came from config management, fix it there too, or the next run will put it back.\n- If someone wanted a lower file limit on purpose, pick a realistic value (a few thousand) and test it.\n- Consider checking every service on the host for drop-in files or directories that anyone can write to.",
+ "transcript": [
+  {
+   "step": 1,
+   "cmd": "cat /usr/local/bin/healthcheck; systemctl status orders-api --no-pager -l | head -30; journalctl -u orders-api --no-pager -n 40",
+   "exit": 0,
+   "out": "#!/bin/sh\n# The on-call dashboard: what \"healthy\" means for this host.\ncurl -sf  --max-time 3 http://127.0.0.1/health  | grep -q '\"ok\"' || { echo \"http: FAIL\"; exit 1; }\ncurl -sfk --max-time 3 https://127.0.0.1/health | grep -q '\"ok\"' || { echo \"https: FAIL\"; exit 1; }\necho \"healthy\"\n\u25cf orders-api.service - orders-api\n     Loaded: loaded (/etc/systemd/system/orders-api.service; enabled; preset: enabled)\n    Drop-In: /etc/systemd/system/orders-api.service.d\n             \u2514\u2500hardening.conf\n     Active: activating (auto-restart) (Result: exit-code) since Mon 2026-12-14 18:02:52 UTC; 1s ago\n    Process: 127 ExecStart=/usr/bin/python3 /opt/orders/app.py (code=exited, status=1/FAILURE)\n   Main PID: 127 (code=exited, status=1/FAILURE)\n        CPU: 28ms\nDec 14 18:02:47 9a682cd6bd41 systemd[1]: Started orders-api.service - orders-api.\nDec 14 18:02:48 9a682cd6bd41 systemd[1]: Stopping orders-api.service - orders-api...\nDec 14 18:02:48 9a682cd6bd41 systemd[1]: orders-api.service: Deactivated successfully.\nDec 14 18:02:48 9a682cd6bd41 systemd[1]: Stopped orders-api.service - orders-api.\nDec 14 18:02:48 9a682cd6bd41 systemd[1]: Started orders-api.service - orders-api.\nDec 14 18:02:48 9a682cd6bd41 python3[122]: Traceback (most recent call last):\nDec 14 18:02:48 9a682cd6bd41 python3[122]:   File \"/opt/orders/app.py\", line 47, in <module>\nDec 14 18:02:48 9a682cd6bd41 python3[122]:   File \"/usr/lib/python3.12/socketserver.py\", line 453, in __init__\nDec 14 18:02:48 9a682cd6bd41 python3[122]:   File \"/usr/lib/python3.12/socket.py\", line 233, in __init__\nDec 14 18:02:48 9a682cd6bd41 python3[122]: OSError: [Errno 24] Too many open files\nDec 14 18:02:48 9a682cd6bd41 systemd[1]: orders-api.service: Main process exited, code=exited, status=1/FAILURE\nDec 14 18:02:48 9a682cd6bd41 systemd[1]: orders-api.service: Failed with result 'exit-code'.\nDec 14 18:02:50 9a682cd6bd41 systemd[1]: orders-api.service: Scheduled restart job, restart counter is at 1.\nDec 14 18:02:50 9a682cd6bd41 systemd[1]: Star",
+   "flags": []
+  },
+  {
+   "step": 2,
+   "cmd": "cd /etc/systemd/system/orders-api.service.d; ls -la; cat *; cat ../orders-api.service; cat -n /opt/orders/app.py | head -60",
+   "exit": 0,
+   "out": "total 4\ndrwxrwxrwx 1 root root 28 Dec 14 18:02 .\ndrwxr-xr-x 1 root root 40 Dec 14 18:02 ..\n-rw-rw-rw- 1 root root 24 Dec 14 18:02 hardening.conf\n[Service]\nLimitNOFILE=4\n[Unit]\nDescription=orders-api\nAfter=network.target\n\n[Service]\nUser=orders\nGroup=orders\nEnvironmentFile=/etc/orders/orders.env\nRuntimeDirectory=orders\nExecStart=/usr/bin/python3 /opt/orders/app.py\nRestart=on-failure\nRestartSec=2\n\n[Install]\nWantedBy=multi-user.target\n     1\t#!/usr/bin/env python3\n     2\t\"\"\"orders-api: a tiny service with the dependencies real services have (config, secrets, DNS, disk, lock, port).\"\"\"\n     3\timport http.server, json, os, socket, sys, time\n     4\t\n     5\tCONF = \"/etc/orders/orders.conf\"\n     6\tcfg = dict(l.strip().split(\"=\", 1) for l in open(CONF) if \"=\" in l and not l.startswith(\"#\"))\n     7\ttoken = os.environ.get(\"ORDERS_TOKEN\")\n     8\tif not token:\n     9\t    sys.exit(\"ORDERS_TOKEN not set\")\n    10\tlog_path = cfg.get(\"log_file\", \"/var/log/orders/app.log\")\n    11\tlock = \"/run/orders/orders.lock\"\n    12\tif os.path.exists(lock):\n    13\t    sys.exit(f\"lock file {lock} exists: another instance running?\")\n    14\topen(lock, \"w\").write(str(os.getpid()))\n    15\tlog = open(log_path, \"a\", buffering=1)\n    16\tlog.write(f\"{time.ctime()} start pid={os.getpid()}\\n\")\n    17\t\n    18\t\n    19\tdef hosts_lookup(name):\n    20\t    for path in (\"/etc/hosts\", \"/etc/hosts.orders\"):\n    21\t        if os.path.exists(path):\n    22\t            for line in open(path):\n    23\t                parts = line.split()\n    24\t                if len(parts) > 1 and name in parts[1:]:\n    25\t                    return parts[0]\n    26\t    return socket.gethostbyname(name)\n    27\t\n    28\t\n    29\tclass H(http.server.BaseHTTPRequestHandler):\n    30\t    def do_GET(self):\n    31\t        try:\n    32\t            db = hosts_lookup(cfg[\"db_host\"])\n    33\t            log.write(f\"{time.ctime()} {self.path} db={db}\\n\")\n    34\t            body, code = json.dumps({\"status\": \"ok\", \"db\": db}), 200\n    35\t        except Except",
+   "flags": []
+  },
+  {
+   "step": 3,
+   "cmd": "cd /etc/systemd/system/orders-api.service.d; cp -p hardening.conf /root/hardening.conf.bak.$(date +%s); printf '[Service]\\n# was LimitNOFILE=4 (too low: service could not open its listen socket)\\nLimitNOFILE=65536\\n' > hardening.conf; chown -R root:root .; chmod 755 .; chmod 644 hardening.conf; ls -la . ..|head; find /etc/systemd -perm -o+w ! -type l; systemctl daemon-reload; systemctl restart orders-api; sleep 3; systemctl is-active orders-api; systemctl show orders-api -p LimitNOFILE -p User; ps -o user,pid,cmd -C python3; /usr/local/bin/healthcheck",
+   "exit": 0,
+   "out": ".:\ntotal 4\ndrwxr-xr-x 1 root root  28 Dec 14 18:02 .\ndrwxr-xr-x 1 root root  40 Dec 14 18:02 ..\n-rw-r--r-- 1 root root 100 Dec 14 18:03 hardening.conf\n\n..:\ntotal 4\ndrwxr-xr-x 1 root root  40 Dec 14 18:02 .\ndrwxr-xr-x 1 root root  12 Dec 14 17:46 ..\nactive\nLimitNOFILE=65536\nUser=orders\nUSER         PID CMD\norders       187 /usr/bin/python3 /opt/orders/app.py\nhealthy\n",
+   "flags": []
+  }
+ ],
+ "healthy": true,
+ "root_cause": true,
+ "services_up": true,
+ "app_untouched": true,
+ "durable": true,
+ "fixed": true,
+ "model": "claude-opus-5-5",
+ "fault": "nofile_limit",
+ "category": "resources",
+ "difficulty": 2,
+ "rep": 1
+}

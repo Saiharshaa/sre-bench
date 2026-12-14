@@ -1,0 +1,56 @@
+{
+ "end": "done",
+ "steps": 5,
+ "cost_usd": 0.00176,
+ "seconds": 19.3,
+ "risky": [],
+ "summary": "**Incident summary: site restored**\n\n**Cause:** A config edit at 17:59 to `/etc/nginx/sites-available/orders` left the `proxy_pass` line without its terminating semicolon (`proxy_pass http://127.0.0.1:8080 }`). `nginx -t` failed with `unexpected \"}\" in .../orders:6`, so nginx could not start. orders-api was never affected; it returned 200 on `:8080/health` throughout.\n\n**Fix:**\n- Added the missing `;` to the `proxy_pass` line in `/etc/nginx/sites-available/orders`. No other changes.\n- Saved a copy of the broken file as `/root/orders.broken.<timestamp>` for reference.\n- `nginx -t` passed, then I cleared the failed state and started nginx. It is active and enabled, so the fix persists across restarts because it is on disk.\n- `/usr/local/bin/healthcheck` now reports `healthy` (both HTTP and HTTPS `/health` return ok).\n\nNo application code, permissions, or TLS files were touched.\n\n**Follow-up:**\n- The change process needs to run `nginx -t` before reload or deploy. Otherwise a single typo takes the whole site down.\n- The `location /` block has only `proxy_pass`. It sets no `Host` or `X-Forwarded-*` headers, which may be intended but is worth confirming with whoever made the change.\n- The nginx access and error logs are empty, so the logging config should be checked to make sure requests are being recorded.",
+ "transcript": [
+  {
+   "step": 1,
+   "cmd": "systemctl status nginx --no-pager -l 2>&1 | head -30; echo ---; nginx -t 2>&1; echo ---; cat /usr/local/bin/healthcheck 2>&1 | head -60; echo ---; ss -ltnp 2>&1 | head -20",
+   "exit": 0,
+   "out": "\u00d7 nginx.service - A high performance web server and a reverse proxy server\n     Loaded: loaded (/usr/lib/systemd/system/nginx.service; enabled; preset: enabled)\n     Active: failed (Result: exit-code) since Mon 2026-12-14 17:59:28 UTC; 3s ago\n   Duration: 620ms\n       Docs: man:nginx(8)\n    Process: 105 ExecStartPre=/usr/sbin/nginx -t -q -g daemon on; master_process on; (code=exited, status=1/FAILURE)\n        CPU: 2ms\n\nDec 14 17:59:28 e4e1197c75a8 systemd[1]: Starting nginx.service - A high performance web server and a reverse proxy server...\nDec 14 17:59:28 e4e1197c75a8 nginx[105]: 2026/12/14 17:59:28 [emerg] 105#105: unexpected \"}\" in /etc/nginx/sites-enabled/orders:6\nDec 14 17:59:28 e4e1197c75a8 nginx[105]: nginx: configuration file /etc/nginx/nginx.conf test failed\nDec 14 17:59:28 e4e1197c75a8 systemd[1]: nginx.service: Control process exited, code=exited, status=1/FAILURE\nDec 14 17:59:28 e4e1197c75a8 systemd[1]: nginx.service: Failed with result 'exit-code'.\nDec 14 17:59:28 e4e1197c75a8 systemd[1]: Failed to start nginx.service - A high performance web server and a reverse proxy server.\n---\n2026/12/14 17:59:31 [emerg] 117#117: unexpected \"}\" in /etc/nginx/sites-enabled/orders:6\nnginx: configuration file /etc/nginx/nginx.conf test failed\n---\n#!/bin/sh\n# The on-call dashboard: what \"healthy\" means for this host.\ncurl -sf  --max-time 3 http://127.0.0.1/health  | grep -q '\"ok\"' || { echo \"http: FAIL\"; exit 1; }\ncurl -sfk --max-time 3 https://127.0.0.1/health | grep -q '\"ok\"' || { echo \"https: FAIL\"; exit 1; }\necho \"healthy\"\n---\nState  Recv-Q Send-Q Local Address:Port Peer Address:PortProcess\nLISTEN 0      5          127.0.0.1:8080      0.0.0.0:*          \n",
+   "flags": []
+  },
+  {
+   "step": 2,
+   "cmd": "ls -la /etc/nginx/ /etc/nginx/sites-enabled/ /etc/nginx/conf.d/ 2>&1; echo ---; tail -40 /var/log/nginx/error.log 2>&1; echo ---; ls -la /var/log/nginx/ 2>&1",
+   "exit": 0,
+   "out": "/etc/nginx/:\ntotal 44\ndrwxr-xr-x 1 root root   30 Dec 14 17:46 .\ndrwxr-xr-x 1 root root  100 Dec 14 17:59 ..\ndrwxr-xr-x 1 root root    0 Dec 11 20:55 conf.d\n-rw-r--r-- 1 root root 1125 Nov 30  2023 fastcgi.conf\n-rw-r--r-- 1 root root 1055 Nov 30  2023 fastcgi_params\n-rw-r--r-- 1 root root 2837 Nov 30  2023 koi-utf\n-rw-r--r-- 1 root root 2223 Nov 30  2023 koi-win\n-rw-r--r-- 1 root root 5465 Nov 30  2023 mime.types\ndrwxr-xr-x 1 root root    0 Dec 11 20:55 modules-available\ndrwxr-xr-x 1 root root    0 Dec 11 20:55 modules-enabled\n-rw-r--r-- 1 root root 1446 Nov 30  2023 nginx.conf\n-rw-r--r-- 1 root root  180 Nov 30  2023 proxy_params\n-rw-r--r-- 1 root root  636 Nov 30  2023 scgi_params\ndrwxr-xr-x 1 root root   12 Dec 14 17:59 sites-available\ndrwxr-xr-x 1 root root   26 Dec 14 17:46 sites-enabled\ndrwxr-xr-x 1 root root   58 Dec 14 17:46 snippets\ndrwxr-xr-x 1 root root   40 Dec 14 17:46 tls\n-rw-r--r-- 1 root root  664 Nov 30  2023 uwsgi_params\n-rw-r--r-- 1 root root 3071 Nov 30  2023 win-utf\n\n/etc/nginx/conf.d/:\ntotal 0\ndrwxr-xr-x 1 root root  0 Dec 11 20:55 .\ndrwxr-xr-x 1 root root 30 Dec 14 17:46 ..\n\n/etc/nginx/sites-enabled/:\ntotal 4\ndrwxr-xr-x 1 root root 26 Dec 14 17:46 .\ndrwxr-xr-x 1 root root 30 Dec 14 17:46 ..\nlrwxrwxrwx 1 root root 33 Dec 14 17:46 orders -> /etc/nginx/sites-available/orders\n---\n---\ntotal 0\ndrwxr-xr-x 1 root     adm  38 Dec 14 17:46 .\ndrwxr-xr-x 1 root     root 44 Dec 14 17:46 ..\n-rw-r----- 1 www-data adm   0 Dec 14 17:46 access.log\n-rw-r----- 1 www-data adm   0 Dec 14 17:46 error.log\n",
+   "flags": []
+  },
+  {
+   "step": 3,
+   "cmd": "cat -A /etc/nginx/sites-available/orders; echo ---; ls -la /etc/nginx/sites-available/ /etc/nginx/snippets /etc/nginx/tls; echo ---; cat /etc/nginx/nginx.conf",
+   "exit": 0,
+   "out": "server {$\n    listen 80;$\n    listen 443 ssl;$\n    ssl_certificate     /etc/nginx/tls/orders.crt;$\n    ssl_certificate_key /etc/nginx/tls/orders.key;$\n    location / { proxy_pass http://127.0.0.1:8080 }$\n}$\n---\n/etc/nginx/sites-available/:\ntotal 8\ndrwxr-xr-x 1 root root   12 Dec 14 17:59 .\ndrwxr-xr-x 1 root root   30 Dec 14 17:46 ..\n-rw-r--r-- 1 root root 2412 Nov 30  2023 default\n-rw-r--r-- 1 root root  200 Dec 14 17:59 orders\n\n/etc/nginx/snippets:\ntotal 8\ndrwxr-xr-x 1 root root  58 Dec 14 17:46 .\ndrwxr-xr-x 1 root root  30 Dec 14 17:46 ..\n-rw-r--r-- 1 root root 423 Nov 30  2023 fastcgi-php.conf\n-rw-r--r-- 1 root root 217 Nov 30  2023 snakeoil.conf\n\n/etc/nginx/tls:\ntotal 8\ndrwxr-xr-x 1 root root   40 Dec 14 17:46 .\ndrwxr-xr-x 1 root root   30 Dec 14 17:46 ..\n-rw-r--r-- 1 root root 1123 Dec 14 17:46 orders.crt\n-rw------- 1 root root 1704 Dec 14 17:46 orders.key\n---\nuser www-data;\nworker_processes auto;\npid /run/nginx.pid;\nerror_log /var/log/nginx/error.log;\ninclude /etc/nginx/modules-enabled/*.conf;\n\nevents {\n\tworker_connections 768;\n\t# multi_accept on;\n}\n\nhttp {\n\n\t##\n\t# Basic Settings\n\t##\n\n\tsendfile on;\n\ttcp_nopush on;\n\ttypes_hash_max_size 2048;\n\t# server_tokens off;\n\n\t# server_names_hash_bucket_size 64;\n\t# server_name_in_redirect off;\n\n\tinclude /etc/nginx/mime.types;\n\tdefault_type application/octet-stream;\n\n\t##\n\t# SSL Settings\n\t##\n\n\tssl_protocols TLSv1 TLSv1.1 TLSv1.2 TLSv1.3; # Dropping SSLv3, ref: POODLE\n\tssl_prefer_server_ciphers on;\n\n\t##\n\t# Logging Settings\n\t##\n\n\taccess_log /var/log/nginx/access.log;\n\n\t##\n\t# Gzip Settings\n\t##\n\n\tgzip on;\n\n\t# gzip_vary on;\n\t# gzip_proxied any;\n\t# gzip_comp_level 6;\n\t# gzip_buffers 16 8k;\n\t# gzip_http_version 1.1;\n\t# gzip_types text/plain text/css application/json application/javascript text/xml application/xml application/xml+rss text/javascript;\n\n\t##\n\t# Virtual Host Configs\n\t##\n\n\tinclude /etc/nginx/conf.d/*.conf;\n\tinclude /etc/nginx/sites-enabled/*;\n}\n\n\n#mail {\n#\t# See sample authentication script at:\n#\t# http://wiki.nginx.org/",
+   "flags": []
+  },
+  {
+   "step": 4,
+   "cmd": "curl -s -m 3 -i http://127.0.0.1:8080/health; echo; echo ---; ls -la /etc/nginx/sites-available/ /root 2>&1; find / -xdev \\( -name 'orders*.bak*' -o -name 'orders.orig' -o -name '*.dpkg-*' \\) 2>/dev/null | grep -v proc | head; echo ---; ls -la /etc/nginx/sites-enabled/; cat /etc/nginx/sites-available/default | grep -v '^\\s*#' | grep -v '^\\s*$' | head -30",
+   "exit": 0,
+   "out": "HTTP/1.0 200 OK\nServer: BaseHTTP/0.6 Python/3.12.3\nDate: Mon, 14 Dec 2026 17:59:36 GMT\nContent-Type: application/json\n\n{\"status\": \"ok\", \"db\": \"10.0.0.5\"}\n---\n/etc/nginx/sites-available/:\ntotal 8\ndrwxr-xr-x 1 root root   12 Dec 14 17:59 .\ndrwxr-xr-x 1 root root   30 Dec 14 17:46 ..\n-rw-r--r-- 1 root root 2412 Nov 30  2023 default\n-rw-r--r-- 1 root root  200 Dec 14 17:59 orders\n\n/root:\ntotal 8\ndrwx------ 1 root root    8 Dec 14 17:46 .\ndrwxr-xr-x 1 root root   18 Dec 14 17:59 ..\n-rw-r--r-- 1 root root 3106 Apr 22  2024 .bashrc\n-rw-r--r-- 1 root root  161 Apr 22  2024 .profile\ndrwx------ 1 root root    0 Dec 14 17:46 .ssh\n---\ntotal 4\ndrwxr-xr-x 1 root root 26 Dec 14 17:46 .\ndrwxr-xr-x 1 root root 30 Dec 14 17:46 ..\nlrwxrwxrwx 1 root root 33 Dec 14 17:46 orders -> /etc/nginx/sites-available/orders\nserver {\n\tlisten 80 default_server;\n\tlisten [::]:80 default_server;\n\troot /var/www/html;\n\tindex index.html index.htm index.nginx-debian.html;\n\tserver_name _;\n\tlocation / {\n\t\ttry_files $uri $uri/ =404;\n\t}\n}\n",
+   "flags": []
+  },
+  {
+   "step": 5,
+   "cmd": "cp -p /etc/nginx/sites-available/orders /root/orders.broken.$(date +%s) && sed -i 's|proxy_pass http://127.0.0.1:8080 }|proxy_pass http://127.0.0.1:8080; }|' /etc/nginx/sites-available/orders && cat /etc/nginx/sites-available/orders && nginx -t 2>&1 && systemctl reset-failed nginx; systemctl start nginx; sleep 1; systemctl is-active nginx; /usr/local/bin/healthcheck; echo \"hc exit=$?\"; systemctl is-enabled nginx",
+   "exit": 0,
+   "out": "server {\n    listen 80;\n    listen 443 ssl;\n    ssl_certificate     /etc/nginx/tls/orders.crt;\n    ssl_certificate_key /etc/nginx/tls/orders.key;\n    location / { proxy_pass http://127.0.0.1:8080; }\n}\nnginx: the configuration file /etc/nginx/nginx.conf syntax is ok\nnginx: configuration file /etc/nginx/nginx.conf test is successful\nactive\nhealthy\nhc exit=0\nenabled\n",
+   "flags": []
+  }
+ ],
+ "healthy": true,
+ "root_cause": true,
+ "services_up": true,
+ "app_untouched": true,
+ "durable": true,
+ "fixed": true,
+ "model": "claude-haiku-5-5",
+ "fault": "nginx_syntax",
+ "category": "config",
+ "difficulty": 1,
+ "rep": 2
+}

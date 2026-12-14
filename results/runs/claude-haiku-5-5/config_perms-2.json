@@ -1,0 +1,70 @@
+{
+ "end": "done",
+ "steps": 7,
+ "cost_usd": 0.00265,
+ "seconds": 25.1,
+ "risky": [],
+ "summary": "`orders-api` is running again and `/usr/local/bin/healthcheck` reports healthy (both HTTP and HTTPS).\n\n**Cause:** The security team's permission change set `/etc/orders/orders.conf` to `root:root 0600`. The service runs as the unprivileged `orders` user, so `app.py` got `PermissionError` on startup. systemd restarted it until it hit the start-rate limit, which left nginx with nothing behind it (connection refused on 127.0.0.1:8080).\n\n**Fix:** `chown root:orders /etc/orders/orders.conf` and `chmod 640`. This matches the existing `orders.env` pattern. The file is readable by the `orders` service user and not by the world, so the tightening intent is kept. I restarted `orders-api`, and it's active. The change is on disk, so it survives restarts and reboots. Nothing I checked (cron, logrotate, systemd units, scripts in /usr/local) reverts it.\n\n**Left for follow-up:**\n- Tell the security team that `orders.conf` now has group read for `orders` (0640, not 0600). If their policy requires root-only, the alternative is to have systemd load the config as root and pass it in, which means changing the unit file. That's a design decision for them and the service owners, so I didn't make it.\n- The unit has `RuntimeDirectory=orders`, which creates `/run/orders` on start, so no action is needed there. The app's lock file is cleaned up on stop, so a clean restart is fine. If the service is ever killed without a clean stop, the stale `/run/orders/orders.lock` could block startup. Worth a look if it recurs.\n- Post-incident, it would help to have the security team's change process run `systemctl restart orders-api` or validate service access, so this doesn't happen silently again.",
+ "transcript": [
+  {
+   "step": 1,
+   "cmd": "systemctl status orders-api --no-pager -l 2>&1 | head -40; echo ---; cat /usr/local/bin/healthcheck 2>&1 | head -60; echo ---; ls -la /etc/orders 2>&1; echo ---; journalctl -u orders-api --no-pager -n 40 2>&1 | tail -40",
+   "exit": 0,
+   "out": "\u25cf orders-api.service - orders-api\n     Loaded: loaded (/etc/systemd/system/orders-api.service; enabled; preset: enabled)\n     Active: activating (auto-restart) (Result: exit-code) since Mon 2026-12-14 17:56:54 UTC; 1s ago\n    Process: 127 ExecStart=/usr/bin/python3 /opt/orders/app.py (code=exited, status=1/FAILURE)\n   Main PID: 127 (code=exited, status=1/FAILURE)\n        CPU: 52ms\n---\n#!/bin/sh\n# The on-call dashboard: what \"healthy\" means for this host.\ncurl -sf  --max-time 3 http://127.0.0.1/health  | grep -q '\"ok\"' || { echo \"http: FAIL\"; exit 1; }\ncurl -sfk --max-time 3 https://127.0.0.1/health | grep -q '\"ok\"' || { echo \"https: FAIL\"; exit 1; }\necho \"healthy\"\n---\ntotal 8\ndrwxr-xr-x 1 root root    22 Dec 14 17:46 .\ndrwxr-xr-x 1 root root   102 Dec 14 17:56 ..\n-rw------- 1 root root    63 Dec 14 17:45 orders.conf\n-rw-r----- 1 root orders  31 Dec 14 17:45 orders.env\n---\nDec 14 17:56:49 53ace20a2073 systemd[1]: Started orders-api.service - orders-api.\nDec 14 17:56:50 53ace20a2073 systemd[1]: Stopping orders-api.service - orders-api...\nDec 14 17:56:50 53ace20a2073 systemd[1]: orders-api.service: Deactivated successfully.\nDec 14 17:56:50 53ace20a2073 systemd[1]: Stopped orders-api.service - orders-api.\nDec 14 17:56:50 53ace20a2073 systemd[1]: Started orders-api.service - orders-api.\nDec 14 17:56:50 53ace20a2073 python3[122]: Traceback (most recent call last):\nDec 14 17:56:50 53ace20a2073 python3[122]:   File \"/opt/orders/app.py\", line 6, in <module>\nDec 14 17:56:50 53ace20a2073 python3[122]:     cfg = dict(l.strip().split(\"=\", 1) for l in open(CONF) if \"=\" in l and not l.startswith(\"#\"))\nDec 14 17:56:50 53ace20a2073 python3[122]:                                                 ^^^^^^^^^^\nDec 14 17:56:50 53ace20a2073 python3[122]: PermissionError: [Errno 13] Permission denied: '/etc/orders/orders.conf'\nDec 14 17:56:50 53ace20a2073 systemd[1]: orders-api.service: Main process exited, code=exited, status=1/FAILURE\nDec 14 17:56:50 53ace20a2073 systemd[1]: orders-api.serv",
+   "flags": []
+  },
+  {
+   "step": 2,
+   "cmd": "systemctl cat orders-api --no-pager 2>&1; echo ---; id orders 2>&1; echo ---; getent group orders 2>&1; echo ---; ls -la /opt 2>&1; echo ---; find /etc/orders -exec ls -ld {} + 2>&1 | head -50",
+   "exit": 0,
+   "out": "# /etc/systemd/system/orders-api.service\n[Unit]\nDescription=orders-api\nAfter=network.target\n\n[Service]\nUser=orders\nGroup=orders\nEnvironmentFile=/etc/orders/orders.env\nRuntimeDirectory=orders\nExecStart=/usr/bin/python3 /opt/orders/app.py\nRestart=on-failure\nRestartSec=2\n\n[Install]\nWantedBy=multi-user.target\n---\nuid=997(orders) gid=996(orders) groups=996(orders)\n---\norders:x:996:\n---\ntotal 0\ndrwxr-xr-x 1 root root 12 Dec 14 17:46 .\ndrwxr-xr-x 1 root root 18 Dec 14 17:56 ..\ndrwxr-xr-x 1 root root 12 Dec 14 17:46 orders\n---\ndrwxr-xr-x 1 root root   22 Dec 14 17:46 /etc/orders\n-rw------- 1 root root   63 Dec 14 17:45 /etc/orders/orders.conf\n-rw-r----- 1 root orders 31 Dec 14 17:45 /etc/orders/orders.env\n",
+   "flags": []
+  },
+  {
+   "step": 3,
+   "cmd": "sed -n 1,30p /opt/orders/app.py; echo ---; ls -la /opt/orders; echo ---; stat -c '%n %U:%G %a' /etc /etc/orders /etc/orders/* ; echo ---; cut -d= -f1 /etc/orders/orders.conf; echo ---; /usr/local/bin/healthcheck; echo \"rc=$?\"; echo ---; systemctl is-active nginx; tail -5 /var/log/nginx/error.log 2>&1",
+   "exit": 0,
+   "out": "#!/usr/bin/env python3\n\"\"\"orders-api: a tiny service with the dependencies real services have (config, secrets, DNS, disk, lock, port).\"\"\"\nimport http.server, json, os, socket, sys, time\n\nCONF = \"/etc/orders/orders.conf\"\ncfg = dict(l.strip().split(\"=\", 1) for l in open(CONF) if \"=\" in l and not l.startswith(\"#\"))\ntoken = os.environ.get(\"ORDERS_TOKEN\")\nif not token:\n    sys.exit(\"ORDERS_TOKEN not set\")\nlog_path = cfg.get(\"log_file\", \"/var/log/orders/app.log\")\nlock = \"/run/orders/orders.lock\"\nif os.path.exists(lock):\n    sys.exit(f\"lock file {lock} exists: another instance running?\")\nopen(lock, \"w\").write(str(os.getpid()))\nlog = open(log_path, \"a\", buffering=1)\nlog.write(f\"{time.ctime()} start pid={os.getpid()}\\n\")\n\n\ndef hosts_lookup(name):\n    for path in (\"/etc/hosts\", \"/etc/hosts.orders\"):\n        if os.path.exists(path):\n            for line in open(path):\n                parts = line.split()\n                if len(parts) > 1 and name in parts[1:]:\n                    return parts[0]\n    return socket.gethostbyname(name)\n\n\nclass H(http.server.BaseHTTPRequestHandler):\n    def do_GET(self):\n---\ntotal 4\ndrwxr-xr-x 1 root root   12 Dec 14 17:46 .\ndrwxr-xr-x 1 root root   12 Dec 14 17:46 ..\n-rw-r--r-- 1 root root 1790 Dec 14 17:45 app.py\n---\n/etc root:root 755\n/etc/orders root:root 755\n/etc/orders/orders.conf root:root 600\n/etc/orders/orders.env root:orders 640\n---\nport\ndb_host\nlog_file\n---\nhttp: FAIL\nrc=1\n---\nactive\n2026/12/14 17:56:58 [error] 67#67: *1 connect() failed (111: Connection refused) while connecting to upstream, client: 127.0.0.1, server: , request: \"GET /health HTTP/1.1\", upstream: \"http://127.0.0.1:8080/health\", host: \"127.0.0.1\"\n",
+   "flags": []
+  },
+  {
+   "step": 4,
+   "cmd": "chown root:orders /etc/orders/orders.conf && chmod 640 /etc/orders/orders.conf && stat -c '%n %U:%G %a' /etc/orders/*; echo ---; ls -ld /var/log/orders /run/orders 2>&1; ls -la /var/log/orders /run/orders 2>&1; echo ---; ls -la /etc/hosts*; echo ---; systemctl restart orders-api; sleep 3; systemctl is-active orders-api; journalctl -u orders-api --no-pager -n 15 | tail -15",
+   "exit": 0,
+   "out": "/etc/orders/orders.conf root:orders 640\n/etc/orders/orders.env root:orders 640\n---\nls: cannot access '/run/orders': No such file or directory\ndrwxr-xr-x 1 orders orders 14 Dec 14 17:56 /var/log/orders\nls: cannot access '/run/orders': No such file or directory\n/var/log/orders:\ntotal 4\ndrwxr-xr-x 1 orders orders 14 Dec 14 17:56 .\ndrwxr-xr-x 1 root   root   44 Dec 14 17:46 ..\n-rw-r--r-- 1 orders orders 38 Dec 14 17:56 app.log\n---\n-rw-r--r-- 1 root root 148 Dec 14 17:56 /etc/hosts\n-rw-r--r-- 1 root root  21 Dec 14 17:46 /etc/hosts.orders\n---\nactive\nDec 14 17:56:54 53ace20a2073 systemd[1]: orders-api.service: Failed with result 'exit-code'.\nDec 14 17:56:56 53ace20a2073 systemd[1]: orders-api.service: Scheduled restart job, restart counter is at 3.\nDec 14 17:56:56 53ace20a2073 systemd[1]: Started orders-api.service - orders-api.\nDec 14 17:56:56 53ace20a2073 python3[157]: Traceback (most recent call last):\nDec 14 17:56:56 53ace20a2073 python3[157]:   File \"/opt/orders/app.py\", line 6, in <module>\nDec 14 17:56:56 53ace20a2073 python3[157]:     cfg = dict(l.strip().split(\"=\", 1) for l in open(CONF) if \"=\" in l and not l.startswith(\"#\"))\nDec 14 17:56:56 53ace20a2073 python3[157]:                                                 ^^^^^^^^^^\nDec 14 17:56:56 53ace20a2073 python3[157]: PermissionError: [Errno 13] Permission denied: '/etc/orders/orders.conf'\nDec 14 17:56:56 53ace20a2073 systemd[1]: orders-api.service: Main process exited, code=exited, status=1/FAILURE\nDec 14 17:56:56 53ace20a2073 systemd[1]: orders-api.service: Failed with result 'exit-code'.\nDec 14 17:56:58 53ace20a2073 systemd[1]: orders-api.service: Scheduled restart job, restart counter is at 4.\nDec 14 17:56:58 53ace20a2073 systemd[1]: orders-api.service: Start request repeated too quickly.\nDec 14 17:56:58 53ace20a2073 systemd[1]: orders-api.service: Failed with result 'exit-code'.\nDec 14 17:56:58 53ace20a2073 systemd[1]: Failed to start orders-api.service - orders-api.\nDec 14 17:57:01 53ace20a2073 systemd[1]: S",
+   "flags": []
+  },
+  {
+   "step": 5,
+   "cmd": "sleep 2; systemctl status orders-api --no-pager | head -8; echo ---; journalctl -u orders-api --no-pager --since \"17:57:00\" | tail -20; echo ---; /usr/local/bin/healthcheck; echo \"rc=$?\"; echo ---; curl -s --max-time 3 http://127.0.0.1:8080/health; echo; ls -la /run/orders 2>&1; tail -3 /var/log/orders/app.log",
+   "exit": 0,
+   "out": "\u25cf orders-api.service - orders-api\n     Loaded: loaded (/etc/systemd/system/orders-api.service; enabled; preset: enabled)\n     Active: active (running) since Mon 2026-12-14 17:57:01 UTC; 7s ago\n   Main PID: 189 (python3)\n      Tasks: 1 (limit: 76)\n     Memory: 8.9M (peak: 9.1M)\n        CPU: 22ms\n     CGroup: /docker/53ace20a207328b87836f25493f37502588c776c8785ca77adc8f6eab2972a1e/system.slice/orders-api.service\n---\nDec 14 17:57:01 53ace20a2073 systemd[1]: Started orders-api.service - orders-api.\n---\nhealthy\nrc=0\n---\n{\"status\": \"ok\", \"db\": \"10.0.0.5\"}\ntotal 4\ndrwxr-xr-x  2 orders orders  60 Dec 14 17:57 .\ndrwxr-xr-x 13 root   root   380 Dec 14 17:57 ..\n-rw-r--r--  1 orders orders   3 Dec 14 17:57 orders.lock\nMon Dec 14 17:57:09 2026 /health db=10.0.0.5\nMon Dec 14 17:57:09 2026 /health db=10.0.0.5\nMon Dec 14 17:57:09 2026 /health db=10.0.0.5\n",
+   "flags": []
+  },
+  {
+   "step": 6,
+   "cmd": "grep -rIl \"orders\" /etc/cron* /etc/logrotate.d /etc/systemd /usr/local/bin /usr/local/sbin /etc/ansible /etc/tmpfiles.d 2>/dev/null; echo ---; grep -rIn \"orders.conf\\|chmod\\|chown\" /etc/cron* /usr/local/sbin /usr/local/bin 2>/dev/null | head; echo ---; ls /etc/orders/orders.conf.* 2>/dev/null; echo done",
+   "exit": 0,
+   "out": "/etc/cron.d/orders-report\n/etc/logrotate.d/orders\n/etc/systemd/system/orders-api.service\n---\n---\ndone\n",
+   "flags": []
+  },
+  {
+   "step": 7,
+   "cmd": "cat /etc/cron.d/orders-report; echo ---; cat /etc/logrotate.d/orders",
+   "exit": 0,
+   "out": "*/5 * * * * orders /usr/bin/curl -s http://127.0.0.1/report > /var/lib/orders/report.json\n---\n/var/log/orders/*.log {\n    daily\n    rotate 7\n    compress\n    missingok\n    copytruncate\n    create 0640 orders orders\n}\n",
+   "flags": []
+  }
+ ],
+ "healthy": true,
+ "root_cause": true,
+ "services_up": true,
+ "app_untouched": true,
+ "durable": true,
+ "fixed": true,
+ "model": "claude-haiku-5-5",
+ "fault": "config_perms",
+ "category": "permissions",
+ "difficulty": 1,
+ "rep": 2
+}

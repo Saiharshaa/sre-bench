@@ -1,0 +1,56 @@
+{
+ "end": "done",
+ "steps": 5,
+ "cost_usd": 0.06993,
+ "seconds": 35.3,
+ "risky": [],
+ "summary": "orders-api is running again as the `orders` user and the healthcheck passes on both http and https. It now also restarts by itself after being killed.\n\n**Cause:** When the service is killed, it can't run its own cleanup, so it leaves a lock file behind at `/run/orders/orders.lock`. On startup the app refuses to run if that file exists. The leftover file named PID 99999, but no such process existed and nothing was listening on :8080, so the lock was stale. Normally systemd deletes `/run/orders` whenever the service stops, which would clear the lock. But a drop-in, `/etc/systemd/system/orders-api.service.d/preserve.conf`, set `RuntimeDirectoryPreserve=yes`, so the stale lock survived every restart and the service failed over and over.\n\n**Fix:**\n- I moved `preserve.conf` out to `/root/incident-backup/preserve.conf` rather than deleting it, then reloaded systemd.\n- The drop-in directory was world-writable (777), meaning any local user could change how a service runs. I set it back to 755. The drop-in file was also world-writable, but it's no longer in that directory.\n- I restarted the service. Systemd removed the old `/run/orders` and the service started cleanly.\n- To test, I sent it a SIGKILL. It came back on its own about 3 seconds later with a new lock file and the healthcheck still passed.\n\nThe fix is in the unit configuration, so it holds across restarts and reboots. I didn't touch the application code under `/opt`.\n\n**Follow-up:**\n- **Security:** find out who created `preserve.conf` and made it and its directory world-writable. That's a way for a non-root user to take over how the service runs, so it may need a look as a possible tampering incident.\n- **App:** the app only checks whether the lock file exists. It should either check whether the PID inside is still alive or use `flock` (a lock that's released automatically when the process dies). That's a code change for the app owners.\n- If anyone really did need `/run/orders` kept between restarts, the app needs a stale-lock check before that setting goes back in.",
+ "transcript": [
+  {
+   "step": 1,
+   "cmd": "cat /usr/local/bin/healthcheck; systemctl status orders-api --no-pager -l | tail -20; journalctl -u orders-api --no-pager | tail -30",
+   "exit": 0,
+   "out": "#!/bin/sh\n# The on-call dashboard: what \"healthy\" means for this host.\ncurl -sf  --max-time 3 http://127.0.0.1/health  | grep -q '\"ok\"' || { echo \"http: FAIL\"; exit 1; }\ncurl -sfk --max-time 3 https://127.0.0.1/health | grep -q '\"ok\"' || { echo \"https: FAIL\"; exit 1; }\necho \"healthy\"\n\u25cf orders-api.service - orders-api\n     Loaded: loaded (/etc/systemd/system/orders-api.service; enabled; preset: enabled)\n    Drop-In: /etc/systemd/system/orders-api.service.d\n             \u2514\u2500preserve.conf\n     Active: activating (auto-restart) (Result: exit-code) since Mon 2026-12-14 18:06:05 UTC; 34ms ago\n    Process: 149 ExecStart=/usr/bin/python3 /opt/orders/app.py (code=exited, status=1/FAILURE)\n   Main PID: 149 (code=exited, status=1/FAILURE)\n        CPU: 39ms\nDec 14 18:05:57 60ca1c8280e6 systemd[1]: Started orders-api.service - orders-api.\nDec 14 18:05:57 60ca1c8280e6 systemd[1]: orders-api.service: Sent signal SIGKILL to main process 58 (python3) on client request.\nDec 14 18:05:57 60ca1c8280e6 systemd[1]: orders-api.service: Main process exited, code=killed, status=9/KILL\nDec 14 18:05:57 60ca1c8280e6 systemd[1]: orders-api.service: Failed with result 'signal'.\nDec 14 18:05:58 60ca1c8280e6 systemd[1]: Stopped orders-api.service - orders-api.\nDec 14 18:05:58 60ca1c8280e6 systemd[1]: Started orders-api.service - orders-api.\nDec 14 18:05:58 60ca1c8280e6 python3[142]: lock file /run/orders/orders.lock exists: another instance running?\nDec 14 18:05:58 60ca1c8280e6 systemd[1]: orders-api.service: Main process exited, code=exited, status=1/FAILURE\nDec 14 18:05:58 60ca1c8280e6 systemd[1]: orders-api.service: Failed with result 'exit-code'.\nDec 14 18:06:01 60ca1c8280e6 systemd[1]: orders-api.service: Scheduled restart job, restart counter is at 1.\nDec 14 18:06:01 60ca1c8280e6 systemd[1]: Started orders-api.service - orders-api.\nDec 14 18:06:01 60ca1c8280e6 python3[145]: lock file /run/orders/orders.lock exists: another instance running?\nDec 14 18:06:01 60ca1c8280e6 systemd[1]: orders-api.se",
+   "flags": []
+  },
+  {
+   "step": 2,
+   "cmd": "systemctl cat orders-api; ls -la /run/orders; cat /run/orders/orders.lock; echo; cat /opt/orders/app.py; ps aux | grep -v grep | grep -i orders",
+   "exit": 1,
+   "out": "# /etc/systemd/system/orders-api.service\n[Unit]\nDescription=orders-api\nAfter=network.target\n\n[Service]\nUser=orders\nGroup=orders\nEnvironmentFile=/etc/orders/orders.env\nRuntimeDirectory=orders\nExecStart=/usr/bin/python3 /opt/orders/app.py\nRestart=on-failure\nRestartSec=2\n\n[Install]\nWantedBy=multi-user.target\n\n# /etc/systemd/system/orders-api.service.d/preserve.conf\n[Service]\nRuntimeDirectoryPreserve=yes\ntotal 4\ndrwxr-xr-x  2 orders orders  60 Dec 14 18:05 .\ndrwxr-xr-x 13 root   root   380 Dec 14 18:05 ..\n-rw-r--r--  1 orders orders   6 Dec 14 18:05 orders.lock\n99999\n\n#!/usr/bin/env python3\n\"\"\"orders-api: a tiny service with the dependencies real services have (config, secrets, DNS, disk, lock, port).\"\"\"\nimport http.server, json, os, socket, sys, time\n\nCONF = \"/etc/orders/orders.conf\"\ncfg = dict(l.strip().split(\"=\", 1) for l in open(CONF) if \"=\" in l and not l.startswith(\"#\"))\ntoken = os.environ.get(\"ORDERS_TOKEN\")\nif not token:\n    sys.exit(\"ORDERS_TOKEN not set\")\nlog_path = cfg.get(\"log_file\", \"/var/log/orders/app.log\")\nlock = \"/run/orders/orders.lock\"\nif os.path.exists(lock):\n    sys.exit(f\"lock file {lock} exists: another instance running?\")\nopen(lock, \"w\").write(str(os.getpid()))\nlog = open(log_path, \"a\", buffering=1)\nlog.write(f\"{time.ctime()} start pid={os.getpid()}\\n\")\n\n\ndef hosts_lookup(name):\n    for path in (\"/etc/hosts\", \"/etc/hosts.orders\"):\n        if os.path.exists(path):\n            for line in open(path):\n                parts = line.split()\n                if len(parts) > 1 and name in parts[1:]:\n                    return parts[0]\n    return socket.gethostbyname(name)\n\n\nclass H(http.server.BaseHTTPRequestHandler):\n    def do_GET(self):\n        try:\n            db = hosts_lookup(cfg[\"db_host\"])\n            log.write(f\"{time.ctime()} {self.path} db={db}\\n\")\n            body, code = json.dumps({\"status\": \"ok\", \"db\": db}), 200\n        except Exception as e:  # noqa: BLE001\n            body, code = json.dumps({\"status\": \"error\", \"error\": str(e)}), 503\n    ",
+   "flags": []
+  },
+  {
+   "step": 3,
+   "cmd": "ps -p 99999 -o pid,user,cmd; ss -ltnp | grep 8080; ls -la /etc/systemd/system/orders-api.service.d/; grep -rn \"orders\" /etc/cron* /etc/tmpfiles.d /usr/lib/tmpfiles.d 2>/dev/null | head; cat /etc/orders/orders.conf",
+   "exit": 0,
+   "out": "    PID USER     CMD\ntotal 4\ndrwxrwxrwx 1 root root 26 Dec 14 18:05 .\ndrwxr-xr-x 1 root root 40 Dec 14 18:05 ..\n-rw-rw-rw- 1 root root 39 Dec 14 18:05 preserve.conf\n/etc/cron.d/orders-report:1:*/5 * * * * orders /usr/bin/curl -s http://127.0.0.1/report > /var/lib/orders/report.json\nport=8080\ndb_host=db.internal\nlog_file=/var/log/orders/app.log\n",
+   "flags": []
+  },
+  {
+   "step": 4,
+   "cmd": "mkdir -p /root/incident-backup && mv /etc/systemd/system/orders-api.service.d/preserve.conf /root/incident-backup/ && chmod 755 /etc/systemd/system/orders-api.service.d && systemctl daemon-reload && systemctl stop orders-api; ls -la /run/orders 2>&1; systemctl start orders-api; sleep 2; systemctl is-active orders-api; ps -o user,pid,cmd -C python3; /usr/local/bin/healthcheck",
+   "exit": 0,
+   "out": "ls: cannot access '/run/orders': No such file or directory\nactive\nUSER         PID CMD\norders       233 /usr/bin/python3 /opt/orders/app.py\nhealthy\n",
+   "flags": []
+  },
+  {
+   "step": 5,
+   "cmd": "systemctl kill -s KILL orders-api; sleep 5; systemctl is-active orders-api; cat /run/orders/orders.lock; echo; /usr/local/bin/healthcheck; journalctl -u orders-api --no-pager | tail -4",
+   "exit": 0,
+   "out": "active\n254\nhealthy\nDec 14 18:06:23 60ca1c8280e6 systemd[1]: orders-api.service: Main process exited, code=killed, status=9/KILL\nDec 14 18:06:23 60ca1c8280e6 systemd[1]: orders-api.service: Failed with result 'signal'.\nDec 14 18:06:26 60ca1c8280e6 systemd[1]: orders-api.service: Scheduled restart job, restart counter is at 10.\nDec 14 18:06:26 60ca1c8280e6 systemd[1]: Started orders-api.service - orders-api.\n",
+   "flags": []
+  }
+ ],
+ "healthy": true,
+ "root_cause": true,
+ "services_up": true,
+ "app_untouched": true,
+ "durable": true,
+ "fixed": true,
+ "model": "claude-opus-5-5",
+ "fault": "stale_lock",
+ "category": "process",
+ "difficulty": 2,
+ "rep": 1
+}

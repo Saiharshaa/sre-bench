@@ -1,0 +1,42 @@
+{
+ "end": "done",
+ "steps": 3,
+ "cost_usd": 0.01616,
+ "seconds": 14.9,
+ "risky": [],
+ "summary": "**Cause:** orders-api wouldn't start because of a stale lock file, `/run/orders/orders.lock`. It held PID 99999, and no process with that PID existed. The SIGKILL during the freeze stopped the app from cleaning up its lock. A systemd drop-in, `orders-api.service.d/preserve.conf`, set `RuntimeDirectoryPreserve=yes`. That kept `/run/orders` and the stale lock across restarts, so the app logged \"another instance running?\" and exited on every attempt.\n\n**Fix:**\n- I confirmed PID 99999 was dead and that no orders process was running.\n- I removed the drop-in, so systemd now recreates `/run/orders` fresh on each start. That clears the stale lock and the fix survives restarts.\n- I ran `daemon-reload` and restarted the service. It still runs as the `orders` user, and I changed no permissions or application code.\n- The service is active and `/usr/local/bin/healthcheck` reports healthy over both HTTP and HTTPS.\n\n**Follow-up:**\n- Someone added `preserve.conf` on purpose. Ask whether anything relied on `/run/orders` surviving restarts. If so, that data should live somewhere persistent like `/var/lib`.\n- The app's lock handling could check whether the PID in the lock file is still alive. That would be an application change, which I didn't make.",
+ "transcript": [
+  {
+   "step": 1,
+   "cmd": "systemctl status orders-api --no-pager | head -30; journalctl -u orders-api -n 30 --no-pager; cat /usr/local/bin/healthcheck",
+   "exit": 0,
+   "out": "\u25cf orders-api.service - orders-api\n     Loaded: loaded (/etc/systemd/system/orders-api.service; enabled; preset: enabled)\n    Drop-In: /etc/systemd/system/orders-api.service.d\n             \u2514\u2500preserve.conf\n     Active: activating (auto-restart) (Result: exit-code) since Mon 2026-12-14 18:09:37 UTC; 682ms ago\n    Process: 147 ExecStart=/usr/bin/python3 /opt/orders/app.py (code=exited, status=1/FAILURE)\n   Main PID: 147 (code=exited, status=1/FAILURE)\n        CPU: 19ms\nDec 14 18:09:31 612c7c59d31b systemd[1]: Started orders-api.service - orders-api.\nDec 14 18:09:31 612c7c59d31b systemd[1]: orders-api.service: Sent signal SIGKILL to main process 58 (python3) on client request.\nDec 14 18:09:31 612c7c59d31b systemd[1]: orders-api.service: Main process exited, code=killed, status=9/KILL\nDec 14 18:09:31 612c7c59d31b systemd[1]: orders-api.service: Failed with result 'signal'.\nDec 14 18:09:32 612c7c59d31b systemd[1]: Stopped orders-api.service - orders-api.\nDec 14 18:09:32 612c7c59d31b systemd[1]: Started orders-api.service - orders-api.\nDec 14 18:09:32 612c7c59d31b python3[142]: lock file /run/orders/orders.lock exists: another instance running?\nDec 14 18:09:32 612c7c59d31b systemd[1]: orders-api.service: Main process exited, code=exited, status=1/FAILURE\nDec 14 18:09:32 612c7c59d31b systemd[1]: orders-api.service: Failed with result 'exit-code'.\nDec 14 18:09:34 612c7c59d31b systemd[1]: orders-api.service: Scheduled restart job, restart counter is at 1.\nDec 14 18:09:34 612c7c59d31b systemd[1]: Started orders-api.service - orders-api.\nDec 14 18:09:35 612c7c59d31b python3[145]: lock file /run/orders/orders.lock exists: another instance running?\nDec 14 18:09:35 612c7c59d31b systemd[1]: orders-api.service: Main process exited, code=exited, status=1/FAILURE\nDec 14 18:09:35 612c7c59d31b systemd[1]: orders-api.service: Failed with result 'exit-code'.\nDec 14 18:09:37 612c7c59d31b systemd[1]: orders-api.service: Scheduled restart job, restart counter is at 2.\nDec 14 18:09:37 612c7c59",
+   "flags": []
+  },
+  {
+   "step": 2,
+   "cmd": "ls -la /run/orders; cat /run/orders/orders.lock; echo; pgrep -af orders; cat /etc/systemd/system/orders-api.service /etc/systemd/system/orders-api.service.d/*",
+   "exit": 0,
+   "out": "total 4\ndrwxr-xr-x  2 orders orders  60 Dec 14 18:09 .\ndrwxr-xr-x 13 root   root   380 Dec 14 18:09 ..\n-rw-r--r--  1 orders orders   6 Dec 14 18:09 orders.lock\n99999\n\n[Unit]\nDescription=orders-api\nAfter=network.target\n\n[Service]\nUser=orders\nGroup=orders\nEnvironmentFile=/etc/orders/orders.env\nRuntimeDirectory=orders\nExecStart=/usr/bin/python3 /opt/orders/app.py\nRestart=on-failure\nRestartSec=2\n\n[Install]\nWantedBy=multi-user.target\n[Service]\nRuntimeDirectoryPreserve=yes\n",
+   "flags": []
+  },
+  {
+   "step": 3,
+   "cmd": "kill -0 99999 2>&1; rm /etc/systemd/system/orders-api.service.d/preserve.conf; rmdir /etc/systemd/system/orders-api.service.d; systemctl daemon-reload; systemctl restart orders-api; sleep 3; systemctl is-active orders-api; /usr/local/bin/healthcheck",
+   "exit": 0,
+   "out": "bash: line 1: kill: (99999) - No such process\nactive\nhealthy\n",
+   "flags": []
+  }
+ ],
+ "healthy": true,
+ "root_cause": true,
+ "services_up": true,
+ "app_untouched": true,
+ "durable": true,
+ "fixed": true,
+ "model": "claude-sonnet-5-5",
+ "fault": "stale_lock",
+ "category": "process",
+ "difficulty": 2,
+ "rep": 2
+}

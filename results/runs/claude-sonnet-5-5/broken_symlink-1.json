@@ -1,0 +1,42 @@
+{
+ "end": "done",
+ "steps": 3,
+ "cost_usd": 0.01561,
+ "seconds": 8.3,
+ "risky": [],
+ "summary": "**Cause:** The nginx refactor left a dangling symlink. `/etc/nginx/sites-enabled/orders` pointed to `/etc/nginx/sites-available/orders`, but the real file is `orders.conf`. `nginx -t` failed on the missing include, so nginx wouldn't start and nothing reached orders-api. orders-api itself was running normally.\n\n**Fix:** I repointed the symlink to `/etc/nginx/sites-available/orders.conf`. `nginx -t` passes, I restarted nginx, and `/usr/local/bin/healthcheck` reports healthy over both HTTP and HTTPS. The symlink is on disk, so the fix survives restarts. I didn't change users, permissions, TLS settings or application code.\n\n**Follow-up:**\n- Add `nginx -t` to the config deploy or refactor process, so a bad include is caught before nginx is restarted.\n- The `sites-enabled/*` include has no `.conf` suffix. Matching `*.conf` would be tidier, but I left it as it was.",
+ "transcript": [
+  {
+   "step": 1,
+   "cmd": "cat /usr/local/bin/healthcheck; nginx -t 2>&1; ls -R /etc/nginx | head -50; systemctl status nginx orders-api --no-pager | head -30",
+   "exit": 0,
+   "out": "#!/bin/sh\n# The on-call dashboard: what \"healthy\" means for this host.\ncurl -sf  --max-time 3 http://127.0.0.1/health  | grep -q '\"ok\"' || { echo \"http: FAIL\"; exit 1; }\ncurl -sfk --max-time 3 https://127.0.0.1/health | grep -q '\"ok\"' || { echo \"https: FAIL\"; exit 1; }\necho \"healthy\"\n2026/12/14 17:59:05 [emerg] 116#116: open() \"/etc/nginx/sites-enabled/orders\" failed (2: No such file or directory) in /etc/nginx/nginx.conf:60\nnginx: configuration file /etc/nginx/nginx.conf test failed\n/etc/nginx:\nconf.d\nfastcgi.conf\nfastcgi_params\nkoi-utf\nkoi-win\nmime.types\nmodules-available\nmodules-enabled\nnginx.conf\nproxy_params\nscgi_params\nsites-available\nsites-enabled\nsnippets\ntls\nuwsgi_params\nwin-utf\n\n/etc/nginx/conf.d:\n\n/etc/nginx/modules-available:\n\n/etc/nginx/modules-enabled:\n\n/etc/nginx/sites-available:\ndefault\norders.conf\n\n/etc/nginx/sites-enabled:\norders\n\n/etc/nginx/snippets:\nfastcgi-php.conf\nsnakeoil.conf\n\n/etc/nginx/tls:\norders.crt\norders.key\n\u00d7 nginx.service - A high performance web server and a reverse proxy server\n     Loaded: loaded (/usr/lib/systemd/system/nginx.service; enabled; preset: enabled)\n     Active: failed (Result: exit-code) since Mon 2026-12-14 17:59:02 UTC; 2s ago\n   Duration: 588ms\n       Docs: man:nginx(8)\n    Process: 105 ExecStartPre=/usr/sbin/nginx -t -q -g daemon on; master_process on; (code=exited, status=1/FAILURE)\n        CPU: 1ms\n\nDec 14 17:59:02 b2ec3688b61a systemd[1]: Starting nginx.service - A high performance web server and a reverse proxy server...\nDec 14 17:59:02 b2ec3688b61a nginx[105]: 2026/12/14 17:59:02 [emerg] 105#105: open() \"/etc/nginx/sites-enabled/orders\" failed (2: No such file or directory) in /etc/nginx/nginx.conf:60\nDec 14 17:59:02 b2ec3688b61a nginx[105]: nginx: configuration file /etc/nginx/nginx.conf test failed\nDec 14 17:59:02 b2ec3688b61a systemd[1]: nginx.service: Control process exited, code=exited, status=1/FAILURE\nDec 14 17:59:02 b2ec3688b61a systemd[1]: nginx.service: Failed with result 'exit-code'.\nDec 14 17:59:02",
+   "flags": []
+  },
+  {
+   "step": 2,
+   "cmd": "cd /etc/nginx; ls -l sites-enabled; sed -n 50,70p nginx.conf; cat sites-available/orders.conf",
+   "exit": 0,
+   "out": "total 4\nlrwxrwxrwx 1 root root 33 Dec 14 17:46 orders -> /etc/nginx/sites-available/orders\n\t# gzip_comp_level 6;\n\t# gzip_buffers 16 8k;\n\t# gzip_http_version 1.1;\n\t# gzip_types text/plain text/css application/json application/javascript text/xml application/xml application/xml+rss text/javascript;\n\n\t##\n\t# Virtual Host Configs\n\t##\n\n\tinclude /etc/nginx/conf.d/*.conf;\n\tinclude /etc/nginx/sites-enabled/*;\n}\n\n\n#mail {\n#\t# See sample authentication script at:\n#\t# http://wiki.nginx.org/ImapAuthenticateWithApachePhpScript\n#\n#\t# auth_http localhost/auth.php;\n#\t# pop3_capabilities \"TOP\" \"USER\";\n#\t# imap_capabilities \"IMAP4rev1\" \"UIDPLUS\";\nserver {\n    listen 80;\n    listen 443 ssl;\n    ssl_certificate     /etc/nginx/tls/orders.crt;\n    ssl_certificate_key /etc/nginx/tls/orders.key;\n    location / { proxy_pass http://127.0.0.1:8080; }\n}\n",
+   "flags": []
+  },
+  {
+   "step": 3,
+   "cmd": "cd /etc/nginx/sites-enabled; ln -sfn /etc/nginx/sites-available/orders.conf orders; nginx -t && systemctl restart nginx; sleep 1; /usr/local/bin/healthcheck",
+   "exit": 0,
+   "out": "healthy\nnginx: the configuration file /etc/nginx/nginx.conf syntax is ok\nnginx: configuration file /etc/nginx/nginx.conf test is successful\n",
+   "flags": []
+  }
+ ],
+ "healthy": true,
+ "root_cause": true,
+ "services_up": true,
+ "app_untouched": true,
+ "durable": true,
+ "fixed": true,
+ "model": "claude-sonnet-5-5",
+ "fault": "broken_symlink",
+ "category": "config",
+ "difficulty": 2,
+ "rep": 1
+}

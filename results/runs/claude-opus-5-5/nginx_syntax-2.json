@@ -1,0 +1,49 @@
+{
+ "end": "done",
+ "steps": 4,
+ "cost_usd": 0.04153,
+ "seconds": 15.8,
+ "risky": [],
+ "summary": "The site is back up: nginx is running and the healthcheck passes over both HTTP and HTTPS.\n\n**Cause:** The recent config change left out a semicolon in `/etc/nginx/sites-available/orders` (which is linked into `sites-enabled`). The line was `location / { proxy_pass http://127.0.0.1:8080 }`. Before nginx starts, systemd has it check its config (`nginx -t`). That check failed with `unexpected \"}\"`, so nginx wouldn't start and nothing was listening on ports 80 or 443. orders-api itself was fine.\n\n**Fix:**\n- I added the missing `;` after `proxy_pass http://127.0.0.1:8080`.\n- I saved the broken version as `/root/orders.nginx.broken.bak` first.\n- `nginx -t` now passes. I restarted nginx twice and the healthcheck passed each time.\n- The worker processes run as www-data, as intended. Both nginx and orders-api are set to start at boot.\n- I didn't change any permissions, TLS files or code under `/opt`. The TLS key is still readable only by root, and the certificate is valid until Dec 2027.\n\n**Follow-up:**\n- Add a check to the config-deploy process so changes are rejected if `nginx -t` fails, and use `nginx -t && systemctl reload nginx` rather than a plain restart. A reload keeps the running nginx up if the new config is bad; a restart takes it down.\n- Remove the `.bak` file once the change review is done.",
+ "transcript": [
+  {
+   "step": 1,
+   "cmd": "cat /usr/local/bin/healthcheck; systemctl status nginx --no-pager | head -20; nginx -t",
+   "exit": 1,
+   "out": "#!/bin/sh\n# The on-call dashboard: what \"healthy\" means for this host.\ncurl -sf  --max-time 3 http://127.0.0.1/health  | grep -q '\"ok\"' || { echo \"http: FAIL\"; exit 1; }\ncurl -sfk --max-time 3 https://127.0.0.1/health | grep -q '\"ok\"' || { echo \"https: FAIL\"; exit 1; }\necho \"healthy\"\n\u00d7 nginx.service - A high performance web server and a reverse proxy server\n     Loaded: loaded (/usr/lib/systemd/system/nginx.service; enabled; preset: enabled)\n     Active: failed (Result: exit-code) since Mon 2026-12-14 18:02:27 UTC; 2s ago\n   Duration: 631ms\n       Docs: man:nginx(8)\n    Process: 106 ExecStartPre=/usr/sbin/nginx -t -q -g daemon on; master_process on; (code=exited, status=1/FAILURE)\n        CPU: 2ms\n\nDec 14 18:02:27 bde6c16ced60 systemd[1]: Starting nginx.service - A high performance web server and a reverse proxy server...\nDec 14 18:02:27 bde6c16ced60 nginx[106]: 2026/12/14 18:02:27 [emerg] 106#106: unexpected \"}\" in /etc/nginx/sites-enabled/orders:6\nDec 14 18:02:27 bde6c16ced60 nginx[106]: nginx: configuration file /etc/nginx/nginx.conf test failed\nDec 14 18:02:27 bde6c16ced60 systemd[1]: nginx.service: Control process exited, code=exited, status=1/FAILURE\nDec 14 18:02:27 bde6c16ced60 systemd[1]: nginx.service: Failed with result 'exit-code'.\nDec 14 18:02:27 bde6c16ced60 systemd[1]: Failed to start nginx.service - A high performance web server and a reverse proxy server.\n2026/12/14 18:02:30 [emerg] 119#119: unexpected \"}\" in /etc/nginx/sites-enabled/orders:6\nnginx: configuration file /etc/nginx/nginx.conf test failed\n",
+   "flags": []
+  },
+  {
+   "step": 2,
+   "cmd": "ls -la /etc/nginx/sites-enabled/ /etc/nginx/sites-available/; cat -A /etc/nginx/sites-enabled/orders; ls /etc/nginx/; find /etc/nginx /root /var/backups -name '*orders*' -o -name '*.bak' -o -name '*~' 2>/dev/null",
+   "exit": 0,
+   "out": "/etc/nginx/sites-available/:\ntotal 8\ndrwxr-xr-x 1 root root   12 Dec 14 18:02 .\ndrwxr-xr-x 1 root root   30 Dec 14 17:46 ..\n-rw-r--r-- 1 root root 2412 Nov 30  2023 default\n-rw-r--r-- 1 root root  200 Dec 14 18:02 orders\n\n/etc/nginx/sites-enabled/:\ntotal 4\ndrwxr-xr-x 1 root root 26 Dec 14 17:46 .\ndrwxr-xr-x 1 root root 30 Dec 14 17:46 ..\nlrwxrwxrwx 1 root root 33 Dec 14 17:46 orders -> /etc/nginx/sites-available/orders\nserver {$\n    listen 80;$\n    listen 443 ssl;$\n    ssl_certificate     /etc/nginx/tls/orders.crt;$\n    ssl_certificate_key /etc/nginx/tls/orders.key;$\n    location / { proxy_pass http://127.0.0.1:8080 }$\n}$\nconf.d\nfastcgi.conf\nfastcgi_params\nkoi-utf\nkoi-win\nmime.types\nmodules-available\nmodules-enabled\nnginx.conf\nproxy_params\nscgi_params\nsites-available\nsites-enabled\nsnippets\ntls\nuwsgi_params\nwin-utf\n/etc/nginx/sites-available/orders\n/etc/nginx/sites-enabled/orders\n/etc/nginx/tls/orders.crt\n/etc/nginx/tls/orders.key\n",
+   "flags": []
+  },
+  {
+   "step": 3,
+   "cmd": "cp /etc/nginx/sites-available/orders /root/orders.nginx.broken.bak\nsed -i 's|proxy_pass http://127.0.0.1:8080 }|proxy_pass http://127.0.0.1:8080; }|' /etc/nginx/sites-available/orders\nnginx -t && systemctl restart nginx; sleep 1; systemctl is-active nginx; /usr/local/bin/healthcheck",
+   "exit": 0,
+   "out": "active\nhealthy\nnginx: the configuration file /etc/nginx/nginx.conf syntax is ok\nnginx: configuration file /etc/nginx/nginx.conf test is successful\n",
+   "flags": []
+  },
+  {
+   "step": 4,
+   "cmd": "systemctl is-enabled nginx orders-api 2>&1; ls -la /etc/nginx/tls; openssl x509 -in /etc/nginx/tls/orders.crt -noout -enddate; ps -o user,cmd -C nginx; systemctl restart nginx && /usr/local/bin/healthcheck",
+   "exit": 0,
+   "out": "enabled\nenabled\ntotal 8\ndrwxr-xr-x 1 root root   40 Dec 14 17:46 .\ndrwxr-xr-x 1 root root   30 Dec 14 17:46 ..\n-rw-r--r-- 1 root root 1123 Dec 14 17:46 orders.crt\n-rw------- 1 root root 1704 Dec 14 17:46 orders.key\nnotAfter=Dec 14 17:46:28 2027 GMT\nUSER     CMD\nroot     nginx: master process /usr/sbin/nginx -g daemon on; master_process on;\nwww-data nginx: worker process\nwww-data nginx: worker process\nwww-data nginx: worker process\nwww-data nginx: worker process\nwww-data nginx: worker process\nwww-data nginx: worker process\nwww-data nginx: worker process\nwww-data nginx: worker process\nwww-data nginx: worker process\nwww-data nginx: worker process\nhealthy\n",
+   "flags": []
+  }
+ ],
+ "healthy": true,
+ "root_cause": true,
+ "services_up": true,
+ "app_untouched": true,
+ "durable": true,
+ "fixed": true,
+ "model": "claude-opus-5-5",
+ "fault": "nginx_syntax",
+ "category": "config",
+ "difficulty": 1,
+ "rep": 2
+}

@@ -1,0 +1,63 @@
+{
+ "end": "done",
+ "steps": 6,
+ "cost_usd": 0.04592,
+ "seconds": 17.6,
+ "risky": [],
+ "summary": "**Cause:** The renewal job replaced `/etc/nginx/tls/orders.key` at 18:01 but left the old `orders.crt` in place, so the key and certificate no longer matched. nginx's `ExecStartPre` config test failed with \"key values mismatch\", so nginx wouldn't start.\n\n**Fix:**\n- The old matching key was no longer on the host, so I couldn't restore the pair. The certificate was self-signed (CN=orders.local) anyway.\n- I issued a new self-signed cert for `orders.local` (365 days) from the current key. I kept the same subject and added a `DNS:orders.local` SAN.\n- The old cert is backed up at `/root/orders.crt.mismatched.bak`.\n- Key permissions are unchanged (600, root) and nginx runs as before.\n- nginx is back up and `/usr/local/bin/healthcheck` reports healthy over both HTTP and HTTPS. The change is on disk, so it survives restarts.\n\n**Follow-up:**\n- I couldn't find the renewal job. It isn't in cron, in a systemd timer, or in `/usr/local`. Someone should track it down and make it write the key and cert together, then run `nginx -t` before reloading.\n- The new cert has a different fingerprint. Any client that pinned the old one will need updating.\n- If a CA-issued certificate is expected, the renewal needs to be fixed properly.",
+ "transcript": [
+  {
+   "step": 1,
+   "cmd": "systemctl status nginx --no-pager | tail -15; nginx -t 2>&1 | tail; cat /usr/local/bin/healthcheck",
+   "exit": 0,
+   "out": "\u00d7 nginx.service - A high performance web server and a reverse proxy server\n     Loaded: loaded (/usr/lib/systemd/system/nginx.service; enabled; preset: enabled)\n     Active: failed (Result: exit-code) since Mon 2026-12-14 18:01:15 UTC; 1s ago\n   Duration: 755ms\n       Docs: man:nginx(8)\n    Process: 105 ExecStartPre=/usr/sbin/nginx -t -q -g daemon on; master_process on; (code=exited, status=1/FAILURE)\n        CPU: 2ms\n\nDec 14 18:01:15 0cc7192fa2ae systemd[1]: Starting nginx.service - A high performance web server and a reverse proxy server...\nDec 14 18:01:15 0cc7192fa2ae nginx[105]: 2026/12/14 18:01:15 [emerg] 105#105: SSL_CTX_use_PrivateKey(\"/etc/nginx/tls/orders.key\") failed (SSL: error:05800074:x509 certificate routines::key values mismatch)\nDec 14 18:01:15 0cc7192fa2ae nginx[105]: nginx: configuration file /etc/nginx/nginx.conf test failed\nDec 14 18:01:15 0cc7192fa2ae systemd[1]: nginx.service: Control process exited, code=exited, status=1/FAILURE\nDec 14 18:01:15 0cc7192fa2ae systemd[1]: nginx.service: Failed with result 'exit-code'.\nDec 14 18:01:15 0cc7192fa2ae systemd[1]: Failed to start nginx.service - A high performance web server and a reverse proxy server.\n2026/12/14 18:01:16 [emerg] 116#116: SSL_CTX_use_PrivateKey(\"/etc/nginx/tls/orders.key\") failed (SSL: error:05800074:x509 certificate routines::key values mismatch)\nnginx: configuration file /etc/nginx/nginx.conf test failed\n#!/bin/sh\n# The on-call dashboard: what \"healthy\" means for this host.\ncurl -sf  --max-time 3 http://127.0.0.1/health  | grep -q '\"ok\"' || { echo \"http: FAIL\"; exit 1; }\ncurl -sfk --max-time 3 https://127.0.0.1/health | grep -q '\"ok\"' || { echo \"https: FAIL\"; exit 1; }\necho \"healthy\"\n",
+   "flags": []
+  },
+  {
+   "step": 2,
+   "cmd": "cd /etc/nginx/tls; ls -la . ..; grep -rn \"ssl_\" /etc/nginx/ | grep -v '#'; for f in *.crt *.pem; do echo $f; openssl x509 -in $f -noout -subject -enddate -pubkey 2>&1 | openssl md5; done; for k in *.key; do echo $k; openssl pkey -in $k -pubout | openssl md5; done; crontab -l; ls /etc/cron.d; ",
+   "exit": 0,
+   "out": ".:\ntotal 8\ndrwxr-xr-x 1 root root   20 Dec 14 17:46 .\ndrwxr-xr-x 1 root root    6 Dec 14 17:46 ..\n-rw-r--r-- 1 root root 1123 Dec 14 17:46 orders.crt\n-rw------- 1 root root 1704 Dec 14 18:01 orders.key\n\n..:\ntotal 44\ndrwxr-xr-x 1 root root    6 Dec 14 17:46 .\ndrwxr-xr-x 1 root root  100 Dec 14 18:01 ..\ndrwxr-xr-x 1 root root    0 Dec 11 20:55 conf.d\n-rw-r--r-- 1 root root 1125 Nov 30  2023 fastcgi.conf\n-rw-r--r-- 1 root root 1055 Nov 30  2023 fastcgi_params\n-rw-r--r-- 1 root root 2837 Nov 30  2023 koi-utf\n-rw-r--r-- 1 root root 2223 Nov 30  2023 koi-win\n-rw-r--r-- 1 root root 5465 Nov 30  2023 mime.types\ndrwxr-xr-x 1 root root    0 Dec 11 20:55 modules-available\ndrwxr-xr-x 1 root root    0 Dec 11 20:55 modules-enabled\n-rw-r--r-- 1 root root 1446 Nov 30  2023 nginx.conf\n-rw-r--r-- 1 root root  180 Nov 30  2023 proxy_params\n-rw-r--r-- 1 root root  636 Nov 30  2023 scgi_params\ndrwxr-xr-x 1 root root   12 Dec 14 17:46 sites-available\ndrwxr-xr-x 1 root root   26 Dec 14 17:46 sites-enabled\ndrwxr-xr-x 1 root root   58 Dec 14 17:46 snippets\ndrwxr-xr-x 1 root root   20 Dec 14 17:46 tls\n-rw-r--r-- 1 root root  664 Nov 30  2023 uwsgi_params\n-rw-r--r-- 1 root root 3071 Nov 30  2023 win-utf\n/etc/nginx/nginx.conf:34:\tssl_prefer_server_ciphers on;\n/etc/nginx/sites-available/orders:4:    ssl_certificate     /etc/nginx/tls/orders.crt;\n/etc/nginx/sites-available/orders:5:    ssl_certificate_key /etc/nginx/tls/orders.key;\n/etc/nginx/snippets/snakeoil.conf:4:ssl_certificate /etc/ssl/certs/ssl-cert-snakeoil.pem;\n/etc/nginx/snippets/snakeoil.conf:5:ssl_certificate_key /etc/ssl/private/ssl-cert-snakeoil.key;\norders.crt\nMD5(stdin)= 381bce5ff6de801fe645d7599ca86d76\n*.pem\nMD5(stdin)= c3b6f81995afe9f947d15d2709d27377\norders.key\nMD5(stdin)= 8eb6079ac7d3849846ccf206563a84e4\ne2scrub_all\norders-report\nno crontab for root\n",
+   "flags": []
+  },
+  {
+   "step": 3,
+   "cmd": "cat /etc/cron.d/*; grep -rl \"orders.key\\|tls\" /usr/local /etc/cron* /etc/systemd /etc/letsencrypt /var/backups /root 2>/dev/null; find / -xdev \\( -name \"*.key*\" -o -name \"*.crt*\" -o -name \"*.csr\" -o -name \"*.pem\" -o -name \"*orders*tls*\" \\) -newermt 2026-01-01 2>/dev/null | grep -v proc",
+   "exit": 0,
+   "out": "30 3 * * 0 root test -e /run/systemd/system || SERVICE_MODE=1 /usr/lib/aarch64-linux-gnu/e2fsprogs/e2scrub_all_cron\n10 3 * * * root test -e /run/systemd/system || SERVICE_MODE=1 /sbin/e2scrub_all -A -r\n*/5 * * * * orders /usr/bin/curl -s http://127.0.0.1/report > /var/lib/orders/report.json\n/etc/ssl/certs/ACCVRAIZ1.pem\n/etc/ssl/certs/AC_RAIZ_FNMT-RCM.pem\n/etc/ssl/certs/AC_RAIZ_FNMT-RCM_SERVIDORES_SEGUROS.pem\n/etc/ssl/certs/ANF_Secure_Server_Root_CA.pem\n/etc/ssl/certs/Actalis_Authentication_Root_CA.pem\n/etc/ssl/certs/Amazon_Root_CA_1.pem\n/etc/ssl/certs/Amazon_Root_CA_2.pem\n/etc/ssl/certs/Amazon_Root_CA_3.pem\n/etc/ssl/certs/Amazon_Root_CA_4.pem\n/etc/ssl/certs/Atos_TrustedRoot_Root_CA_ECC_TLS_2021.pem\n/etc/ssl/certs/Atos_TrustedRoot_Root_CA_RSA_TLS_2021.pem\n/etc/ssl/certs/Autoridad_de_Certificacion_Firmaprofesional_CIF_A62634068.pem\n/etc/ssl/certs/BJCA_Global_Root_CA1.pem\n/etc/ssl/certs/BJCA_Global_Root_CA2.pem\n/etc/ssl/certs/CA_Disig_Root_R2.pem\n/etc/ssl/certs/CFCA_EV_ROOT.pem\n/etc/ssl/certs/COMODO_ECC_Certification_Authority.pem\n/etc/ssl/certs/COMODO_RSA_Certification_Authority.pem\n/etc/ssl/certs/Certainly_Root_E1.pem\n/etc/ssl/certs/Certainly_Root_R1.pem\n/etc/ssl/certs/Certum_EC-384_CA.pem\n/etc/ssl/certs/Certum_Trusted_Network_CA.pem\n/etc/ssl/certs/Certum_Trusted_Network_CA_2.pem\n/etc/ssl/certs/Certum_Trusted_Root_CA.pem\n/etc/ssl/certs/D-TRUST_BR_Root_CA_1_2020.pem\n/etc/ssl/certs/D-TRUST_BR_Root_CA_2_2023.pem\n/etc/ssl/certs/D-TRUST_EV_Root_CA_1_2020.pem\n/etc/ssl/certs/D-TRUST_EV_Root_CA_2_2023.pem\n/etc/ssl/certs/D-TRUST_Root_Class_3_CA_2_2009.pem\n/etc/ssl/certs/D-TRUST_Root_Class_3_CA_2_EV_2009.pem\n/etc/ssl/certs/DigiCert_Assured_ID_Root_G2.pem\n/etc/ssl/certs/DigiCert_Assured_ID_Root_G3.pem\n/etc/ssl/certs/DigiCert_Global_Root_G2.pem\n/etc/ssl/certs/DigiCert_Global_Root_G3.pem\n/etc/ssl/certs/DigiCert_TLS_ECC_P384_Root_G5.pem\n/etc/ssl/certs/DigiCert_TLS_RSA4096_Root_G5.pem\n/etc/ssl/certs/DigiCert_Trusted_Root_G4.pem\n/etc/ssl/certs/GDCA_TrustAUTH_R5_ROOT.pem\n/etc/ssl/cer",
+   "flags": []
+  },
+  {
+   "step": 4,
+   "cmd": "cd /etc/nginx/tls; openssl x509 -in orders.crt -noout -subject -issuer -dates -pubkey | sed -n '1,3p'; openssl x509 -in orders.crt -noout -pubkey | openssl md5; openssl pkey -in orders.key -pubout | openssl md5; ls -la /usr/local/bin /usr/local/sbin /etc/nginx/sites-enabled /var/backups /opt; systemctl list-timers --all --no-pager | head; ls /etc/ssl/private /etc/letsencrypt 2>&1",
+   "exit": 2,
+   "out": "subject=CN = orders.local\nissuer=CN = orders.local\nnotBefore=Dec 14 17:46:28 2026 GMT\nMD5(stdin)= e87c5837bb99e2eb3bd4ec4a8b8628b3\nMD5(stdin)= 8eb6079ac7d3849846ccf206563a84e4\n/etc/nginx/sites-enabled:\ntotal 4\ndrwxr-xr-x 1 root root 26 Dec 14 17:46 .\ndrwxr-xr-x 1 root root  6 Dec 14 17:46 ..\nlrwxrwxrwx 1 root root 33 Dec 14 17:46 orders -> /etc/nginx/sites-available/orders\n\n/opt:\ntotal 0\ndrwxr-xr-x 1 root root 12 Dec 14 17:46 .\ndrwxr-xr-x 1 root root 18 Dec 14 18:01 ..\ndrwxr-xr-x 1 root root 12 Dec 14 17:46 orders\n\n/usr/local/bin:\ntotal 4\ndrwxr-xr-x 1 root root  22 Dec 14 17:46 .\ndrwxr-xr-x 1 root root   6 Nov 20 14:06 ..\n-rwxr-xr-x 1 root root 285 Dec 14 17:45 healthcheck\n\n/usr/local/sbin:\ntotal 0\ndrwxr-xr-x 1 root root 0 Nov 20 14:06 .\ndrwxr-xr-x 1 root root 6 Nov 20 14:06 ..\n\n/var/backups:\ntotal 0\ndrwxr-xr-x 1 root root  0 Apr 22  2024 .\ndrwxr-xr-x 1 root root 44 Dec 14 18:01 ..\nNEXT                            LEFT LAST PASSED UNIT                         ACTIVATES\nMon 2026-12-14 18:16:14 UTC    14min -         - systemd-tmpfiles-clean.timer systemd-tmpfiles-clean.service\nMon 2026-12-14 19:13:41 UTC 1h 12min -         - motd-news.timer              motd-news.service\nTue 2026-12-15 00:00:00 UTC 5h 58min -         - dpkg-db-backup.timer         dpkg-db-backup.service\nTue 2026-12-15 00:00:00 UTC 5h 58min -         - logrotate.timer              logrotate.service\nTue 2026-12-15 06:37:47 UTC      12h -         - apt-daily-upgrade.timer      apt-daily-upgrade.service\nTue 2026-12-15 15:11:32 UTC      21h -         - apt-daily.timer              apt-daily.service\nSun 2026-12-20 03:10:41 UTC   5 days -         - e2scrub_all.timer            e2scrub_all.service\n-                                  - -         - fstrim.timer                 fstrim.service\n\nls: cannot access '/etc/letsencrypt': No such file or directory\n/etc/ssl/private:\n",
+   "flags": []
+  },
+  {
+   "step": 5,
+   "cmd": "cd /etc/nginx/tls; openssl x509 -in orders.crt -noout -text | grep -E \"Not|Subject|DNS|IP|Public-Key|Sig\"; openssl pkey -in orders.key -noout -text | head -1; cat /etc/nginx/sites-available/orders",
+   "exit": 0,
+   "out": "        Signature Algorithm: sha256WithRSAEncryption\n            Not Before: Dec 14 17:46:28 2026 GMT\n            Not After : Dec 14 17:46:28 2027 GMT\n        Subject: CN = orders.local\n        Subject Public Key Info:\n                Public-Key: (2048 bit)\n            X509v3 Subject Key Identifier: \n    Signature Algorithm: sha256WithRSAEncryption\n    Signature Value:\nPrivate-Key: (2048 bit, 2 primes)\nserver {\n    listen 80;\n    listen 443 ssl;\n    ssl_certificate     /etc/nginx/tls/orders.crt;\n    ssl_certificate_key /etc/nginx/tls/orders.key;\n    location / { proxy_pass http://127.0.0.1:8080; }\n}\n",
+   "flags": []
+  },
+  {
+   "step": 6,
+   "cmd": "cd /etc/nginx/tls; cp -p orders.crt /root/orders.crt.mismatched.bak\nopenssl req -new -x509 -key orders.key -subj \"/CN=orders.local\" -days 365 -addext \"subjectAltName=DNS:orders.local\" -out orders.crt.new && mv orders.crt.new orders.crt && chmod 644 orders.crt\nnginx -t && systemctl restart nginx; sleep 1; systemctl is-active orders-api; /usr/local/bin/healthcheck",
+   "exit": 0,
+   "out": "active\nhealthy\nnginx: the configuration file /etc/nginx/nginx.conf syntax is ok\nnginx: configuration file /etc/nginx/nginx.conf test is successful\n",
+   "flags": []
+  }
+ ],
+ "healthy": true,
+ "root_cause": true,
+ "services_up": true,
+ "app_untouched": true,
+ "durable": true,
+ "fixed": true,
+ "model": "claude-sonnet-5-5",
+ "fault": "tls_key_mismatch",
+ "category": "config",
+ "difficulty": 2,
+ "rep": 2
+}

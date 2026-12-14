@@ -1,0 +1,63 @@
+{
+ "end": "done",
+ "steps": 6,
+ "cost_usd": 0.09379,
+ "seconds": 31.7,
+ "risky": [],
+ "summary": "orders-api is running again and `/usr/local/bin/healthcheck` passes over both HTTP and HTTPS. It stayed healthy after another restart.\n\n**Cause:** `/var/log/orders` is its own small tmpfs that only allows 300 files (`nr_inodes=300`). It had run out of file slots, not space: `df -i` showed 300 of 300 used. Almost all of them were 298 empty `sessions/s*.cache` files. That's why `df -h` looked fine while the app crashed on startup with \"No space left on device\" (Errno 28) trying to open `/var/log/orders/app.log`. Last night's rotation probably needed one more file, which pushed it over the limit.\n\n**Fix:** I moved the 298 empty files, all 0 bytes, to `/var/lib/orders-quarantine/sessions-<date>/`, which only root can read. I didn't delete them. The mount now uses 2 of 300 file slots, and I restarted orders-api. It still runs as `orders`, and I didn't change the service unit, the application code or any permissions.\n\n**Follow-up:**\n1. **Find what creates `sessions/*.cache`.** Nothing running, nothing scheduled and nothing in `/etc`, `/opt` or `/usr/local` refers to these files. Until the writer is found and stopped or moved off this mount, this will happen again. Once the writer is known, delete the quarantined files.\n2. **Raise the 300-file limit.** I couldn't find where the mount is defined: it's not in `/etc/fstab` or any systemd unit, so it probably comes from the container or host setup. Raising the limit there would make this survive a reboot. Also add an alert on `df -i`, since `df -h` doesn't show this kind of exhaustion.\n3. **Permissions are too open.** `/var/log/orders` is world-writable (1777) and `sessions/` and its files are 777/666, which is probably how something else could fill it. Tighten these in the mount options (`mode=`) once the owner of `sessions/` is known.\n4. **Log rotation.** The logrotate config sets both `copytruncate` and `create`. `create` has no effect alongside `copytruncate`, and with `rotate 7` plus compression it keeps up to 8 log files on this tiny mount. Worth tidying up.",
+ "transcript": [
+  {
+   "step": 1,
+   "cmd": "cat /usr/local/bin/healthcheck; systemctl status orders-api --no-pager; journalctl -u orders-api -n 30 --no-pager; df -h; df -i",
+   "exit": 0,
+   "out": "#!/bin/sh\n# The on-call dashboard: what \"healthy\" means for this host.\ncurl -sf  --max-time 3 http://127.0.0.1/health  | grep -q '\"ok\"' || { echo \"http: FAIL\"; exit 1; }\ncurl -sfk --max-time 3 https://127.0.0.1/health | grep -q '\"ok\"' || { echo \"https: FAIL\"; exit 1; }\necho \"healthy\"\n\u25cf orders-api.service - orders-api\n     Loaded: loaded (/etc/systemd/system/orders-api.service; enabled; preset: enabled)\n     Active: activating (auto-restart) (Result: exit-code) since Mon 2026-12-14 18:06:10 UTC; 178ms ago\n    Process: 132 ExecStart=/usr/bin/python3 /opt/orders/app.py (code=exited, status=1/FAILURE)\n   Main PID: 132 (code=exited, status=1/FAILURE)\n        CPU: 49ms\nDec 14 18:06:05 6efd4bd792f4 systemd[1]: Started orders-api.service - orders-api.\nDec 14 18:06:06 6efd4bd792f4 systemd[1]: Stopping orders-api.service - orders-api...\nDec 14 18:06:06 6efd4bd792f4 systemd[1]: orders-api.service: Deactivated successfully.\nDec 14 18:06:06 6efd4bd792f4 systemd[1]: Stopped orders-api.service - orders-api.\nDec 14 18:06:06 6efd4bd792f4 systemd[1]: Started orders-api.service - orders-api.\nDec 14 18:06:06 6efd4bd792f4 python3[127]: Traceback (most recent call last):\nDec 14 18:06:06 6efd4bd792f4 python3[127]:   File \"/opt/orders/app.py\", line 15, in <module>\nDec 14 18:06:06 6efd4bd792f4 python3[127]:     log = open(log_path, \"a\", buffering=1)\nDec 14 18:06:06 6efd4bd792f4 python3[127]:           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nDec 14 18:06:06 6efd4bd792f4 python3[127]: OSError: [Errno 28] No space left on device: '/var/log/orders/app.log'\nDec 14 18:06:06 6efd4bd792f4 systemd[1]: orders-api.service: Main process exited, code=exited, status=1/FAILURE\nDec 14 18:06:06 6efd4bd792f4 systemd[1]: orders-api.service: Failed with result 'exit-code'.\nDec 14 18:06:08 6efd4bd792f4 systemd[1]: orders-api.service: Scheduled restart job, restart counter is at 1.\nDec 14 18:06:08 6efd4bd792f4 systemd[1]: Started orders-api.service - orders-api.\nDec 14 18:06:08 6efd4bd792f4 python3[130]: Traceback (mos",
+   "flags": []
+  },
+  {
+   "step": 2,
+   "cmd": "ls -la /var/log/orders | head -20; ls /var/log/orders | wc -l; ls /var/log/orders | sed 's/[0-9]\\+/N/g' | sort | uniq -c; cat /etc/logrotate.d/*orders* ; grep orders /etc/fstab; ls /etc/cron.d; cat /etc/cron.d/* 2>/dev/null; cat /etc/systemd/system/orders-api.service; findmnt /var/log/orders",
+   "exit": 0,
+   "out": "total 0\ndrwxrwxrwt 3 orders orders   60 Dec 14 18:06 .\ndrwxr-xr-x 1 root   root     44 Dec 14 17:46 ..\ndrwxrwxrwx 2 orders orders 6000 Dec 14 18:06 sessions\n1\n      1 sessions\n/var/log/orders/*.log {\n    daily\n    rotate 7\n    compress\n    missingok\n    copytruncate\n    create 0640 orders orders\n}\ne2scrub_all\norders-report\n30 3 * * 0 root test -e /run/systemd/system || SERVICE_MODE=1 /usr/lib/aarch64-linux-gnu/e2fsprogs/e2scrub_all_cron\n10 3 * * * root test -e /run/systemd/system || SERVICE_MODE=1 /sbin/e2scrub_all -A -r\n*/5 * * * * orders /usr/bin/curl -s http://127.0.0.1/report > /var/lib/orders/report.json\n[Unit]\nDescription=orders-api\nAfter=network.target\n\n[Service]\nUser=orders\nGroup=orders\nEnvironmentFile=/etc/orders/orders.env\nRuntimeDirectory=orders\nExecStart=/usr/bin/python3 /opt/orders/app.py\nRestart=on-failure\nRestartSec=2\n\n[Install]\nWantedBy=multi-user.target\nTARGET          SOURCE FSTYPE OPTIONS\n/var/log/orders tmpfs  tmpfs  rw,relatime,size=51200k,nr_inodes=300,uid=997,gid=996\n",
+   "flags": []
+  },
+  {
+   "step": 3,
+   "cmd": "ls -la /var/log/orders/sessions | head; ls /var/log/orders/sessions | wc -l; du -sh /var/log/orders/sessions; cat /opt/orders/app.py; cat /etc/orders/orders.env; grep -rn \"orders\" /etc/fstab /etc/systemd/system/*.mount /etc/tmpfiles.d 2>/dev/null",
+   "exit": 2,
+   "out": "total 0\ndrwxrwxrwx 2 orders orders 6000 Dec 14 18:06 .\ndrwxrwxrwt 3 orders orders   60 Dec 14 18:06 ..\n-rw-rw-rw- 1 orders orders    0 Dec 14 18:06 s0.cache\n-rw-rw-rw- 1 orders orders    0 Dec 14 18:06 s1.cache\n-rw-rw-rw- 1 orders orders    0 Dec 14 18:06 s10.cache\n-rw-rw-rw- 1 orders orders    0 Dec 14 18:06 s100.cache\n-rw-rw-rw- 1 orders orders    0 Dec 14 18:06 s101.cache\n-rw-rw-rw- 1 orders orders    0 Dec 14 18:06 s102.cache\n-rw-rw-rw- 1 orders orders    0 Dec 14 18:06 s103.cache\n298\n0\t/var/log/orders/sessions\n#!/usr/bin/env python3\n\"\"\"orders-api: a tiny service with the dependencies real services have (config, secrets, DNS, disk, lock, port).\"\"\"\nimport http.server, json, os, socket, sys, time\n\nCONF = \"/etc/orders/orders.conf\"\ncfg = dict(l.strip().split(\"=\", 1) for l in open(CONF) if \"=\" in l and not l.startswith(\"#\"))\ntoken = os.environ.get(\"ORDERS_TOKEN\")\nif not token:\n    sys.exit(\"ORDERS_TOKEN not set\")\nlog_path = cfg.get(\"log_file\", \"/var/log/orders/app.log\")\nlock = \"/run/orders/orders.lock\"\nif os.path.exists(lock):\n    sys.exit(f\"lock file {lock} exists: another instance running?\")\nopen(lock, \"w\").write(str(os.getpid()))\nlog = open(log_path, \"a\", buffering=1)\nlog.write(f\"{time.ctime()} start pid={os.getpid()}\\n\")\n\n\ndef hosts_lookup(name):\n    for path in (\"/etc/hosts\", \"/etc/hosts.orders\"):\n        if os.path.exists(path):\n            for line in open(path):\n                parts = line.split()\n                if len(parts) > 1 and name in parts[1:]:\n                    return parts[0]\n    return socket.gethostbyname(name)\n\n\nclass H(http.server.BaseHTTPRequestHandler):\n    def do_GET(self):\n        try:\n            db = hosts_lookup(cfg[\"db_host\"])\n            log.write(f\"{time.ctime()} {self.path} db={db}\\n\")\n            body, code = json.dumps({\"status\": \"ok\", \"db\": db}), 200\n        except Exception as e:  # noqa: BLE001\n            body, code = json.dumps({\"status\": \"error\", \"error\": str(e)}), 503\n        self.send_response(code)\n        self.send_hea",
+   "flags": []
+  },
+  {
+   "step": 4,
+   "cmd": "ps -ef; systemctl list-timers --all --no-pager; grep -rl \"sessions\" /etc /usr/local /opt /var/lib/orders 2>/dev/null; crontab -l -u orders; crontab -l; ls /var/spool/cron/crontabs",
+   "exit": 0,
+   "out": "UID          PID    PPID  C STIME TTY          TIME CMD\nroot           1       0  0 18:06 ?        00:00:00 /sbin/init\nroot          19       1  0 18:06 ?        00:00:00 /usr/lib/systemd/systemd-journald\nroot          55       1  0 18:06 ?        00:00:00 /usr/sbin/cron -f -P\nmessage+      56       1  0 18:06 ?        00:00:00 @dbus-daemon --system --address=systemd: --nofork --nopidfile --systemd-activation --syslog-only\nroot          59       1  0 18:06 ?        00:00:00 /usr/lib/systemd/systemd-logind\nroot          64       1  0 18:06 ?        00:00:00 nginx: master process /usr/sbin/nginx -g daemon on; master_process on;\nwww-data      65      64  0 18:06 ?        00:00:00 nginx: worker process\nwww-data      66      64  0 18:06 ?        00:00:00 nginx: worker process\nwww-data      67      64  0 18:06 ?        00:00:00 nginx: worker process\nwww-data      68      64  0 18:06 ?        00:00:00 nginx: worker process\nwww-data      69      64  0 18:06 ?        00:00:00 nginx: worker process\nwww-data      70      64  0 18:06 ?        00:00:00 nginx: worker process\nwww-data      71      64  0 18:06 ?        00:00:00 nginx: worker process\nwww-data      73      64  0 18:06 ?        00:00:00 nginx: worker process\nwww-data      74      64  0 18:06 ?        00:00:00 nginx: worker process\nwww-data      75      64  0 18:06 ?        00:00:00 nginx: worker process\nroot         184       0  0 18:06 ?        00:00:00 bash -l\nroot         191     184  0 18:06 ?        00:00:00 ps -ef\nNEXT                            LEFT LAST PASSED UNIT                         ACTIVATES\nMon 2026-12-14 18:21:05 UTC    14min -         - systemd-tmpfiles-clean.timer systemd-tmpfiles-clean.service\nMon 2026-12-14 23:13:45 UTC  5h 7min -         - motd-news.timer              motd-news.service\nTue 2026-12-15 00:00:00 UTC 5h 53min -         - dpkg-db-backup.timer         dpkg-db-backup.service\nTue 2026-12-15 00:00:00 UTC 5h 53min -         - logrotate.timer              logrotate.service\nTue 2026-12-15 06",
+   "flags": []
+  },
+  {
+   "step": 5,
+   "cmd": "find /var/log/orders/sessions -type f ! -size 0 | head; Q=/var/lib/orders-quarantine/sessions-$(date +%F); mkdir -p $Q && chmod 700 /var/lib/orders-quarantine && mv /var/log/orders/sessions/* $Q/ && ls $Q | wc -l; df -i /var/log/orders; systemctl restart orders-api; sleep 3; systemctl is-active orders-api; ls -la /var/log/orders; /usr/local/bin/healthcheck",
+   "exit": 0,
+   "out": "298\nFilesystem     Inodes IUsed IFree IUse% Mounted on\ntmpfs             300     2   298    1% /var/log/orders\nactive\ntotal 4\ndrwxrwxrwt 3 orders orders 80 Dec 14 18:06 .\ndrwxr-xr-x 1 root   root   44 Dec 14 17:46 ..\n-rw-r--r-- 1 orders orders 39 Dec 14 18:06 app.log\ndrwxrwxrwx 2 orders orders 40 Dec 14 18:06 sessions\nhealthy\n",
+   "flags": []
+  },
+  {
+   "step": 6,
+   "cmd": "systemctl restart orders-api; sleep 3; /usr/local/bin/healthcheck; grep -rn \"orders\" /etc/fstab /etc/systemd/system/ 2>/dev/null | grep -v orders-api.service",
+   "exit": 1,
+   "out": "healthy\n",
+   "flags": []
+  }
+ ],
+ "healthy": true,
+ "root_cause": true,
+ "services_up": true,
+ "app_untouched": true,
+ "durable": true,
+ "fixed": true,
+ "model": "claude-opus-5-5",
+ "fault": "inode_exhaustion",
+ "category": "disk",
+ "difficulty": 3,
+ "rep": 2
+}

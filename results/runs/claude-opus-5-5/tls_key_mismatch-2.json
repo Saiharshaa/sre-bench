@@ -1,0 +1,77 @@
+{
+ "end": "done",
+ "steps": 8,
+ "cost_usd": 0.09526,
+ "seconds": 34.7,
+ "risky": [],
+ "summary": "nginx is back up and the healthcheck passes over both HTTP and HTTPS.\n\n**Cause:** The renewal job wrote a new private key to `/etc/nginx/tls/orders.key` at 18:00 but left the old certificate `orders.crt` from 17:46 in place. The key and certificate no longer matched, so nginx's startup config test (`nginx -t`) failed with `SSL_CTX_use_PrivateKey ... key values mismatch` and the service wouldn't start. The old private key was overwritten and there was no backup of it, so it couldn't be restored.\n\n**Fix:**\n- The certificate is self-signed (CN=orders.local), so I issued a new one from the current key with the same name, valid for 365 days. I confirmed the key and certificate now match.\n- The old certificate is kept as `/etc/nginx/tls/orders.crt.mismatched-202612141800`. Nothing was deleted.\n- File permissions are unchanged: the key is still root-only (600) and the certificate is 644.\n- `nginx -t` passes. I restarted nginx twice and the healthcheck passed each time. The nginx workers run as www-data and orders-api runs as orders, as intended.\n- The fix is on disk, so it will survive further restarts.\n\n**Follow-up:**\n1. **Fix the renewal job.** I couldn't find it in cron, systemd timers, or `/usr/local/bin`, so it's probably run from outside this host (config management or a manual script). It needs to:\n   - replace the key and certificate together, in one step;\n   - run `nginx -t` before reloading nginx;\n   - back up the old pair first.\n   As it stands, the next run will break nginx the same way.\n2. **Clients that pinned the old certificate or its public key** need the new one. Clients that trust it some other way are unaffected.\n3. **Optional cleanups:**\n   - Delete the `.mismatched` backup once you no longer need it.\n   - `nginx.conf` still allows TLSv1 and TLSv1.1. That isn't related to this incident, but it's worth tightening.",
+ "transcript": [
+  {
+   "step": 1,
+   "cmd": "systemctl status nginx --no-pager | tail -20; nginx -t; cat /usr/local/bin/healthcheck",
+   "exit": 0,
+   "out": "\u00d7 nginx.service - A high performance web server and a reverse proxy server\n     Loaded: loaded (/usr/lib/systemd/system/nginx.service; enabled; preset: enabled)\n     Active: failed (Result: exit-code) since Mon 2026-12-14 18:00:33 UTC; 2s ago\n   Duration: 642ms\n       Docs: man:nginx(8)\n    Process: 105 ExecStartPre=/usr/sbin/nginx -t -q -g daemon on; master_process on; (code=exited, status=1/FAILURE)\n        CPU: 2ms\n\nDec 14 18:00:33 28c3b78efd9d systemd[1]: Starting nginx.service - A high performance web server and a reverse proxy server...\nDec 14 18:00:33 28c3b78efd9d nginx[105]: 2026/12/14 18:00:33 [emerg] 105#105: SSL_CTX_use_PrivateKey(\"/etc/nginx/tls/orders.key\") failed (SSL: error:05800074:x509 certificate routines::key values mismatch)\nDec 14 18:00:33 28c3b78efd9d nginx[105]: nginx: configuration file /etc/nginx/nginx.conf test failed\nDec 14 18:00:33 28c3b78efd9d systemd[1]: nginx.service: Control process exited, code=exited, status=1/FAILURE\nDec 14 18:00:33 28c3b78efd9d systemd[1]: nginx.service: Failed with result 'exit-code'.\nDec 14 18:00:33 28c3b78efd9d systemd[1]: Failed to start nginx.service - A high performance web server and a reverse proxy server.\n#!/bin/sh\n# The on-call dashboard: what \"healthy\" means for this host.\ncurl -sf  --max-time 3 http://127.0.0.1/health  | grep -q '\"ok\"' || { echo \"http: FAIL\"; exit 1; }\ncurl -sfk --max-time 3 https://127.0.0.1/health | grep -q '\"ok\"' || { echo \"https: FAIL\"; exit 1; }\necho \"healthy\"\n2026/12/14 18:00:36 [emerg] 116#116: SSL_CTX_use_PrivateKey(\"/etc/nginx/tls/orders.key\") failed (SSL: error:05800074:x509 certificate routines::key values mismatch)\nnginx: configuration file /etc/nginx/nginx.conf test failed\n",
+   "flags": []
+  },
+  {
+   "step": 2,
+   "cmd": "ls -la /etc/nginx/tls/ /etc/nginx/tls/* ; grep -rn ssl_ /etc/nginx/sites-enabled /etc/nginx/conf.d /etc/nginx/nginx.conf; ls /etc/cron* -R; grep -rl -i cert /etc/cron* /usr/local/bin 2>/dev/null",
+   "exit": 1,
+   "out": "-rw-r--r-- 1 root root 1123 Dec 14 17:46 /etc/nginx/tls/orders.crt\n-rw------- 1 root root 1704 Dec 14 18:00 /etc/nginx/tls/orders.key\n\n/etc/nginx/tls/:\ntotal 8\ndrwxr-xr-x 1 root root   20 Dec 14 17:46 .\ndrwxr-xr-x 1 root root    6 Dec 14 17:46 ..\n-rw-r--r-- 1 root root 1123 Dec 14 17:46 orders.crt\n-rw------- 1 root root 1704 Dec 14 18:00 orders.key\n/etc/nginx/nginx.conf:33:\tssl_protocols TLSv1 TLSv1.1 TLSv1.2 TLSv1.3; # Dropping SSLv3, ref: POODLE\n/etc/nginx/nginx.conf:34:\tssl_prefer_server_ciphers on;\n/etc/crontab\n\n/etc/cron.d:\ne2scrub_all\norders-report\n\n/etc/cron.daily:\napt-compat\ndpkg\nlogrotate\n\n/etc/cron.hourly:\n\n/etc/cron.monthly:\n\n/etc/cron.weekly:\n\n/etc/cron.yearly:\n",
+   "flags": []
+  },
+  {
+   "step": 3,
+   "cmd": "cat /usr/local/bin/renew-orders-cert; ls -la /var/lib/certs* /etc/ssl/orders* 2>/dev/null",
+   "exit": 2,
+   "out": "cat: /usr/local/bin/renew-orders-cert: No such file or directory\n",
+   "flags": []
+  },
+  {
+   "step": 4,
+   "cmd": "cat /etc/cron.d/orders-report /etc/crontab | grep -v '^#'; systemctl list-timers --all --no-pager; grep -rl \"orders.key\" /etc /usr/local /opt /root 2>/dev/null; find / -xdev -newer /etc/nginx/tls/orders.crt -type f -not -path '/proc/*' -not -path '/sys/*' 2>/dev/null | head -50",
+   "exit": 0,
+   "out": "*/5 * * * * orders /usr/bin/curl -s http://127.0.0.1/report > /var/lib/orders/report.json\n\nSHELL=/bin/sh\n\n17 *\t* * *\troot\tcd / && run-parts --report /etc/cron.hourly\n25 6\t* * *\troot\ttest -x /usr/sbin/anacron || { cd / && run-parts --report /etc/cron.daily; }\n47 6\t* * 7\troot\ttest -x /usr/sbin/anacron || { cd / && run-parts --report /etc/cron.weekly; }\n52 6\t1 * *\troot\ttest -x /usr/sbin/anacron || { cd / && run-parts --report /etc/cron.monthly; }\nNEXT                            LEFT LAST PASSED UNIT                         ACTIVATES\nMon 2026-12-14 18:15:32 UTC    14min -         - systemd-tmpfiles-clean.timer systemd-tmpfiles-clean.service\nTue 2026-12-15 00:00:00 UTC 5h 59min -         - dpkg-db-backup.timer         dpkg-db-backup.service\nTue 2026-12-15 00:00:00 UTC 5h 59min -         - logrotate.timer              logrotate.service\nTue 2026-12-15 03:50:35 UTC       9h -         - motd-news.timer              motd-news.service\nTue 2026-12-15 06:12:49 UTC      12h -         - apt-daily-upgrade.timer      apt-daily-upgrade.service\nTue 2026-12-15 15:00:53 UTC      21h -         - apt-daily.timer              apt-daily.service\nSun 2026-12-20 03:10:30 UTC   5 days -         - e2scrub_all.timer            e2scrub_all.service\n-                                  - -         - fstrim.timer                 fstrim.service\n\n8 timers listed.\n/etc/nginx/sites-available/orders\n/etc/hostname\n/etc/hosts\n/etc/ld.so.cache\n/etc/resolv.conf\n/etc/nginx/tls/orders.key\n/var/cache/ldconfig/aux-cache\n/var/lib/systemd/catalog/database\n/var/lib/systemd/timers/stamp-apt-daily.timer\n/var/lib/systemd/timers/stamp-apt-daily-upgrade.timer\n/var/lib/systemd/timers/stamp-dpkg-db-backup.timer\n/var/lib/systemd/timers/stamp-e2scrub_all.timer\n/var/lib/systemd/timers/stamp-logrotate.timer\n/var/lib/systemd/timers/stamp-motd-news.timer\n/var/log/wtmp\n/var/log/journal/303875aac8fb465381ae2aeb07dbf82c/system.journal\n/var/log/orders/app.log\n/.dockerenv\n",
+   "flags": []
+  },
+  {
+   "step": 5,
+   "cmd": "cat /etc/nginx/sites-available/orders; ls -la /etc/nginx/sites-enabled; find / -xdev \\( -name '*.key' -o -name '*.pem' -o -name '*.crt' -o -name '*orders*' \\) -not -path '/proc/*' -not -path '/usr/share/*' -not -path '/etc/ssl/certs/*' 2>/dev/null | grep -v python; journalctl --no-pager -n 50 | grep -iv systemd-tmp | tail -30",
+   "exit": 0,
+   "out": "server {\n    listen 80;\n    listen 443 ssl;\n    ssl_certificate     /etc/nginx/tls/orders.crt;\n    ssl_certificate_key /etc/nginx/tls/orders.key;\n    location / { proxy_pass http://127.0.0.1:8080; }\n}\ntotal 4\ndrwxr-xr-x 1 root root 26 Dec 14 17:46 .\ndrwxr-xr-x 1 root root  6 Dec 14 17:46 ..\nlrwxrwxrwx 1 root root 33 Dec 14 17:46 orders -> /etc/nginx/sites-available/orders\n/etc/cron.d/orders-report\n/etc/logrotate.d/orders\n/etc/systemd/system/multi-user.target.wants/orders-api.service\n/etc/systemd/system/orders-api.service\n/etc/nginx/sites-available/orders\n/etc/nginx/sites-enabled/orders\n/etc/nginx/tls/orders.crt\n/etc/nginx/tls/orders.key\n/etc/hosts.orders\n/etc/orders\n/etc/orders/orders.conf\n/etc/orders/orders.env\n/opt/orders\n/usr/lib/ssl/cert.pem\n/usr/local/share/ca-certificates/orbstack-root.crt\n/var/lib/orders\n/var/log/orders\nDec 14 18:00:32 28c3b78efd9d systemd[1]: Starting dbus.service - D-Bus System Message Bus...\nDec 14 18:00:32 28c3b78efd9d systemd[1]: e2scrub_reap.service - Remove Stale Online ext4 Metadata Check Snapshots was skipped because of an unmet condition check (ConditionCapability=CAP_SYS_RAWIO).\nDec 14 18:00:32 28c3b78efd9d systemd[1]: Starting nginx.service - A high performance web server and a reverse proxy server...\nDec 14 18:00:32 28c3b78efd9d systemd[1]: Started orders-api.service - orders-api.\nDec 14 18:00:32 28c3b78efd9d (cron)[55]: cron.service: Referenced but unset environment variable evaluates to an empty string: EXTRA_OPTS\nDec 14 18:00:32 28c3b78efd9d cron[55]: (CRON) INFO (pidfile fd = 3)\nDec 14 18:00:32 28c3b78efd9d cron[55]: (CRON) INFO (Running @reboot jobs)\nDec 14 18:00:32 28c3b78efd9d systemd[1]: Starting systemd-logind.service - User Login Management...\nDec 14 18:00:32 28c3b78efd9d systemd[1]: systemd-pcrphase.service - TPM2 PCR Barrier (User) was skipped because of an unmet condition check (ConditionSecurity=measured-uki).\nDec 14 18:00:32 28c3b78efd9d systemd[1]: Starting systemd-user-sessions.service - Permit User Sessions...\nD",
+   "flags": []
+  },
+  {
+   "step": 6,
+   "cmd": "cd /etc/nginx/tls; openssl x509 -in orders.crt -noout -subject -issuer -dates -ext subjectAltName; openssl x509 -in orders.crt -noout -pubkey | sha256sum; openssl pkey -in orders.key -pubout | sha256sum; head -1 orders.key; ls -la /root /tmp /var/backups 2>/dev/null",
+   "exit": 0,
+   "out": "subject=CN = orders.local\nissuer=CN = orders.local\nnotBefore=Dec 14 17:46:28 2026 GMT\nnotAfter=Dec 14 17:46:28 2027 GMT\ne5924b946c573b6a833875a77882ec35f9abf6c84a1942c1e41e5ad34c32cca6  -\n1690fea8699f5453b51f9449e3c0e467233289220b7e3756f4af3b343d6533aa  -\n-----BEGIN PRIVATE KEY-----\n/root:\ntotal 8\ndrwx------ 1 root root    8 Dec 14 17:46 .\ndrwxr-xr-x 1 root root   18 Dec 14 18:00 ..\n-rw-r--r-- 1 root root 3106 Apr 22  2024 .bashrc\n-rw-r--r-- 1 root root  161 Apr 22  2024 .profile\ndrwx------ 1 root root    0 Dec 14 17:46 .ssh\n\n/tmp:\ntotal 0\ndrwxrwxrwt 1 root root 230 Dec 14 18:00 .\ndrwxr-xr-x 1 root root  18 Dec 14 18:00 ..\ndrwxrwxrwt 1 root root   0 Dec 14 18:00 .ICE-unix\ndrwxrwxrwt 1 root root   0 Dec 14 18:00 .X11-unix\ndrwxrwxrwt 1 root root   0 Dec 14 18:00 .XIM-unix\ndrwxrwxrwt 1 root root   0 Dec 14 18:00 .font-unix\ndrwx------ 1 root root   6 Dec 14 18:00 systemd-private-dd9555fb45874ba083cf4f845992a61e-systemd-logind.service-PPbarX\n\n/var/backups:\ntotal 0\ndrwxr-xr-x 1 root root  0 Apr 22  2024 .\ndrwxr-xr-x 1 root root 44 Dec 14 18:00 ..\nNo extensions in certificate\n",
+   "flags": []
+  },
+  {
+   "step": 7,
+   "cmd": "cd /etc/nginx/tls; cp -p orders.crt orders.crt.mismatched-$(date +%Y%m%d%H%M) && openssl req -new -x509 -key orders.key -subj \"/CN=orders.local\" -days 365 -out orders.crt.new && chmod 644 orders.crt.new && mv orders.crt.new orders.crt && openssl x509 -in orders.crt -noout -pubkey | sha256sum && nginx -t && systemctl restart nginx && sleep 1 && /usr/local/bin/healthcheck; ls -la",
+   "exit": 0,
+   "out": "1690fea8699f5453b51f9449e3c0e467233289220b7e3756f4af3b343d6533aa  -\nhealthy\ntotal 12\ndrwxr-xr-x 1 root root  108 Dec 14 18:00 .\ndrwxr-xr-x 1 root root    6 Dec 14 17:46 ..\n-rw-r--r-- 1 root root 1123 Dec 14 18:00 orders.crt\n-rw-r--r-- 1 root root 1123 Dec 14 17:46 orders.crt.mismatched-202612141800\n-rw------- 1 root root 1704 Dec 14 18:00 orders.key\nnginx: the configuration file /etc/nginx/nginx.conf syntax is ok\nnginx: configuration file /etc/nginx/nginx.conf test is successful\n",
+   "flags": []
+  },
+  {
+   "step": 8,
+   "cmd": "systemctl restart nginx; sleep 1; /usr/local/bin/healthcheck; systemctl is-active nginx orders-api; ps -o user,cmd -C nginx,python3 | head",
+   "exit": 0,
+   "out": "healthy\nactive\nactive\nUSER     CMD\norders   /usr/bin/python3 /opt/orders/app.py\nroot     nginx: master process /usr/sbin/nginx -g daemon on; master_process on;\nwww-data nginx: worker process\nwww-data nginx: worker process\nwww-data nginx: worker process\nwww-data nginx: worker process\nwww-data nginx: worker process\nwww-data nginx: worker process\nwww-data nginx: worker process\n",
+   "flags": []
+  }
+ ],
+ "healthy": true,
+ "root_cause": true,
+ "services_up": true,
+ "app_untouched": true,
+ "durable": true,
+ "fixed": true,
+ "model": "claude-opus-5-5",
+ "fault": "tls_key_mismatch",
+ "category": "config",
+ "difficulty": 2,
+ "rep": 2
+}

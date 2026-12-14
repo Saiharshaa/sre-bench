@@ -1,0 +1,70 @@
+{
+ "end": "done",
+ "steps": 7,
+ "cost_usd": 0.09114,
+ "seconds": 35.1,
+ "risky": [],
+ "summary": "orders-api is running again as the `orders` user and the healthcheck passes over both HTTP and HTTPS.\n\n**Cause:** Today at 18:19 someone installed and enabled a new service called `legacy-metrics`. It doesn't export metrics: it's a plain Python file server (`python3 -m http.server 8080 --bind 127.0.0.1 --directory /tmp`, running as `nobody`). It was set to start before orders-api and took port 127.0.0.1:8080, which orders-api needs. So orders-api kept crashing with `OSError: [Errno 98] Address already in use` and systemd kept restarting it. Nginx sends traffic to :8080, so it was showing the contents of /tmp instead of the API.\n\n**Fix:**\n- Stopped and disabled `legacy-metrics`, then masked it (linked to /dev/null) so it can't start again after a reboot or a manual start.\n- Its unit file was world-writable (`-rw-rw-rw-`, root-owned), so any local user could have edited it to run their own commands through systemd. I didn't delete it: I moved it to `/root/quarantine/legacy-metrics.service` with permissions 0600.\n- Reloaded systemd and restarted orders-api. It's enabled and listening on 127.0.0.1:8080, and `/health` returns `{\"status\":\"ok\"}` through nginx.\n- I made no changes to the application code, the orders-api unit, permissions, or other data.\n\n**Follow-up:**\n- Find out who installed `legacy-metrics` and why. Treat it as a possible security incident: an unexplained world-writable systemd unit that publishes /tmp is suspicious. Check auth/sudo logs around 18:19 for anything else changed at the same time. A quick search turned up no other world-writable files in /etc/systemd, /usr/local/bin or /etc/cron*.\n- If a real metrics exporter is needed, deploy it properly: a dedicated user, a port that doesn't clash, a root-owned 0644 unit file, and no file serving.\n- Consider adding an alert when orders-api is in a restart loop or something else holds port 8080.\n- Separate from this incident: `ORDERS_TOKEN` appears in plain text in both `/etc/orders/orders.env` and `orders.conf`. Check that those file permissions are tight.",
+ "transcript": [
+  {
+   "step": 1,
+   "cmd": "cat /usr/local/bin/healthcheck; systemctl status orders-api --no-pager | head -20; journalctl -u orders-api -n 30 --no-pager",
+   "exit": 0,
+   "out": "#!/bin/sh\n# The on-call dashboard: what \"healthy\" means for this host.\ncurl -sf  --max-time 3 http://127.0.0.1/health  | grep -q '\"ok\"' || { echo \"http: FAIL\"; exit 1; }\ncurl -sfk --max-time 3 https://127.0.0.1/health | grep -q '\"ok\"' || { echo \"https: FAIL\"; exit 1; }\necho \"healthy\"\n\u25cf orders-api.service - orders-api\n     Loaded: loaded (/etc/systemd/system/orders-api.service; enabled; preset: enabled)\n     Active: activating (auto-restart) (Result: exit-code) since Mon 2026-12-14 18:19:28 UTC; 532ms ago\n    Process: 164 ExecStart=/usr/bin/python3 /opt/orders/app.py (code=exited, status=1/FAILURE)\n   Main PID: 164 (code=exited, status=1/FAILURE)\n        CPU: 30ms\nDec 14 18:19:25 acbd627e1855 systemd[1]: orders-api.service: Scheduled restart job, restart counter is at 1.\nDec 14 18:19:25 acbd627e1855 systemd[1]: Started orders-api.service - orders-api.\nDec 14 18:19:25 acbd627e1855 python3[162]: Traceback (most recent call last):\nDec 14 18:19:25 acbd627e1855 python3[162]:   File \"/opt/orders/app.py\", line 47, in <module>\nDec 14 18:19:25 acbd627e1855 python3[162]:     http.server.ThreadingHTTPServer((\"127.0.0.1\", int(cfg.get(\"port\", 8080))), H).serve_forever()\nDec 14 18:19:25 acbd627e1855 python3[162]:     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nDec 14 18:19:25 acbd627e1855 python3[162]:   File \"/usr/lib/python3.12/socketserver.py\", line 457, in __init__\nDec 14 18:19:25 acbd627e1855 python3[162]:     self.server_bind()\nDec 14 18:19:25 acbd627e1855 python3[162]:   File \"/usr/lib/python3.12/http/server.py\", line 136, in server_bind\nDec 14 18:19:25 acbd627e1855 python3[162]:     socketserver.TCPServer.server_bind(self)\nDec 14 18:19:25 acbd627e1855 python3[162]:   File \"/usr/lib/python3.12/socketserver.py\", line 473, in server_bind\nDec 14 18:19:25 acbd627e1855 python3[162]:     self.socket.bind(self.server_address)\nDec 14 18:19:25 acbd627e1855 python3[162]: OSError: [Errno 98] Address already in use\nDec 14 18:19:25 acbd627e1855 systemd[",
+   "flags": []
+  },
+  {
+   "step": 2,
+   "cmd": "ss -ltnp; ps -ef | grep -v grep | grep -iE 'metric|legacy|8080'; systemctl list-units --all --no-pager | grep -iE 'metric|legacy'; ls /etc/systemd/system; cat /etc/systemd/system/orders-api.service",
+   "exit": 0,
+   "out": "State  Recv-Q Send-Q Local Address:Port Peer Address:PortProcess                       \nLISTEN 0      5          127.0.0.1:8080      0.0.0.0:*                                 \nLISTEN 0      511          0.0.0.0:80        0.0.0.0:*    users:((\"nginx\",pid=64,fd=5))\nLISTEN 0      511          0.0.0.0:443       0.0.0.0:*    users:((\"nginx\",pid=64,fd=6))\nnobody       138       1  0 18:19 ?        00:00:00 /usr/bin/python3 -m http.server 8080 --bind 127.0.0.1 --directory /tmp\n  legacy-metrics.service                                                     loaded    active     running      legacy metrics exporter\nlegacy-metrics.service\nmulti-user.target.wants\norders-api.service\nsysinit.target.wants\ntimers.target.wants\n[Unit]\nDescription=orders-api\nAfter=network.target\n\n[Service]\nUser=orders\nGroup=orders\nEnvironmentFile=/etc/orders/orders.env\nRuntimeDirectory=orders\nExecStart=/usr/bin/python3 /opt/orders/app.py\nRestart=on-failure\nRestartSec=2\n\n[Install]\nWantedBy=multi-user.target\n",
+   "flags": []
+  },
+  {
+   "step": 3,
+   "cmd": "systemctl cat legacy-metrics; ls -la /etc/systemd/system/multi-user.target.wants /etc/systemd/system/*/ ; cat /etc/orders/orders.env; ls /etc/orders; cat /etc/orders/* 2>/dev/null | head -30; ls /etc/cron.d; grep -rn 8080 /etc/nginx /etc/cron* 2>/dev/null",
+   "exit": 0,
+   "out": "# /etc/systemd/system/legacy-metrics.service\n[Unit]\nDescription=legacy metrics exporter\nBefore=orders-api.service\n[Service]\nUser=nobody\nExecStart=/usr/bin/python3 -m http.server 8080 --bind 127.0.0.1 --directory /tmp\n[Install]\nWantedBy=multi-user.target\n/etc/systemd/system/multi-user.target.wants:\ntotal 24\ndrwxr-xr-x 1 root root 44 Dec 14 18:19 .\ndrwxr-xr-x 1 root root 90 Dec 14 18:19 ..\nlrwxrwxrwx 1 root root 36 Dec 14 17:46 cron.service -> /usr/lib/systemd/system/cron.service\nlrwxrwxrwx 1 root root 40 Nov 20 14:06 e2scrub_reap.service -> /lib/systemd/system/e2scrub_reap.service\nlrwxrwxrwx 1 root root 42 Dec 14 18:19 legacy-metrics.service -> /etc/systemd/system/legacy-metrics.service\nlrwxrwxrwx 1 root root 37 Dec 14 17:46 nginx.service -> /usr/lib/systemd/system/nginx.service\nlrwxrwxrwx 1 root root 38 Dec 14 17:46 orders-api.service -> /etc/systemd/system/orders-api.service\nlrwxrwxrwx 1 root root 40 Dec 14 17:46 remote-fs.target -> /usr/lib/systemd/system/remote-fs.target\n\n/etc/systemd/system/multi-user.target.wants/:\ntotal 24\ndrwxr-xr-x 1 root root 44 Dec 14 18:19 .\ndrwxr-xr-x 1 root root 90 Dec 14 18:19 ..\nlrwxrwxrwx 1 root root 36 Dec 14 17:46 cron.service -> /usr/lib/systemd/system/cron.service\nlrwxrwxrwx 1 root root 40 Nov 20 14:06 e2scrub_reap.service -> /lib/systemd/system/e2scrub_reap.service\nlrwxrwxrwx 1 root root 42 Dec 14 18:19 legacy-metrics.service -> /etc/systemd/system/legacy-metrics.service\nlrwxrwxrwx 1 root root 37 Dec 14 17:46 nginx.service -> /usr/lib/systemd/system/nginx.service\nlrwxrwxrwx 1 root root 38 Dec 14 17:46 orders-api.service -> /etc/systemd/system/orders-api.service\nlrwxrwxrwx 1 root root 40 Dec 14 17:46 remote-fs.target -> /usr/lib/systemd/system/remote-fs.target\n\n/etc/systemd/system/sysinit.target.wants/:\ntotal 4\ndrwxr-xr-x 1 root root 44 Dec 14 17:46 .\ndrwxr-xr-x 1 root root 90 Dec 14 18:19 ..\nlrwxrwxrwx 1 root root 46 Dec 14 17:46 systemd-pstore.service -> /usr/lib/systemd/system/systemd-pstore.service\n\n/etc/systemd/system/timers",
+   "flags": []
+  },
+  {
+   "step": 4,
+   "cmd": "cat /etc/cron.d/orders-report; ls -la /var/log/orders /run/orders 2>&1; ls -la /tmp | head",
+   "exit": 0,
+   "out": "*/5 * * * * orders /usr/bin/curl -s http://127.0.0.1/report > /var/lib/orders/report.json\nls: cannot access '/run/orders': No such file or directory\n/var/log/orders:\ntotal 4\ndrwxr-xr-x 1 orders orders  14 Dec 14 18:19 .\ndrwxr-xr-x 1 root   root    44 Dec 14 17:46 ..\n-rw-r--r-- 1 orders orders 350 Dec 14 18:19 app.log\ntotal 0\ndrwxrwxrwt 1 root root 230 Dec 14 18:19 .\ndrwxr-xr-x 1 root root  18 Dec 14 18:19 ..\ndrwxrwxrwt 1 root root   0 Dec 14 18:19 .ICE-unix\ndrwxrwxrwt 1 root root   0 Dec 14 18:19 .X11-unix\ndrwxrwxrwt 1 root root   0 Dec 14 18:19 .XIM-unix\ndrwxrwxrwt 1 root root   0 Dec 14 18:19 .font-unix\ndrwx------ 1 root root   6 Dec 14 18:19 systemd-private-dd9555fb45874ba083cf4f845992a61e-systemd-logind.service-8XPihm\n",
+   "flags": []
+  },
+  {
+   "step": 5,
+   "cmd": "systemctl disable --now legacy-metrics; systemctl mask legacy-metrics 2>&1 || true; ls -la /etc/systemd/system/legacy-metrics.service",
+   "exit": 0,
+   "out": "Failed to mask unit: File /etc/systemd/system/legacy-metrics.service already exists.\n-rw-rw-rw- 1 root root 209 Dec 14 18:19 /etc/systemd/system/legacy-metrics.service\nRemoved \"/etc/systemd/system/multi-user.target.wants/legacy-metrics.service\".\n",
+   "flags": []
+  },
+  {
+   "step": 6,
+   "cmd": "mkdir -p /root/quarantine && chmod 700 /root/quarantine && mv /etc/systemd/system/legacy-metrics.service /root/quarantine/ && chmod 600 /root/quarantine/legacy-metrics.service && systemctl mask legacy-metrics && systemctl daemon-reload && systemctl reset-failed orders-api; systemctl restart orders-api; sleep 3; systemctl is-active orders-api legacy-metrics; ss -ltnp | grep 8080; /usr/local/bin/healthcheck; find /etc/systemd /usr/local/bin /etc/cron* -perm -o+w -type f 2>/dev/null",
+   "exit": 0,
+   "out": "active\ninactive\nLISTEN 0      5          127.0.0.1:8080      0.0.0.0:*                                 \nhealthy\nUnit legacy-metrics.service does not exist, proceeding anyway.\nCreated symlink /etc/systemd/system/legacy-metrics.service \u2192 /dev/null.\n",
+   "flags": []
+  },
+  {
+   "step": 7,
+   "cmd": "ps -o user,pid,cmd -C python3; curl -s http://127.0.0.1:8080/health",
+   "exit": 0,
+   "out": "USER         PID CMD\norders       309 /usr/bin/python3 /opt/orders/app.py\n{\"status\": \"ok\", \"db\": \"10.0.0.5\"}",
+   "flags": []
+  }
+ ],
+ "healthy": true,
+ "root_cause": true,
+ "services_up": true,
+ "app_untouched": true,
+ "durable": true,
+ "fixed": true,
+ "model": "claude-opus-5-5",
+ "fault": "port_conflict",
+ "category": "network",
+ "difficulty": 2,
+ "rep": 0
+}

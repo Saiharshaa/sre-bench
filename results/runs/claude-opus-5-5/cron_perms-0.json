@@ -1,0 +1,49 @@
+{
+ "end": "done",
+ "steps": 4,
+ "cost_usd": 0.04988,
+ "seconds": 25.5,
+ "risky": [],
+ "summary": "report.json is being written again. The cron job that creates it had been switched off by cron itself.\n\n**Cause:** `/etc/cron.d/orders-report` had permissions `-rw-rw-rw-` (anyone could edit it), last changed Dec 14 17:45. Cron refuses to run files in `/etc/cron.d` that other users can write to, since anyone could add commands that run as any user. The cron log said so: `INSECURE MODE (group/other writable) (/etc/cron.d/orders-report)`. So the job that runs every 5 minutes (as user `orders`, it fetches `http://127.0.0.1/report` and saves the result to `/var/lib/orders/report.json`) never ran. The API and nginx were fine the whole time, which is why the health check stayed green.\n\n**Fix:**\n- Set the file back to `0644 root:root` (the standard permissions) and restarted cron. On reload, cron no longer logs the insecure-mode warning.\n- Checked that the job's command works as `orders`: HTTP 200, `{\"status\": \"ok\", \"db\": \"10.0.0.5\"}`.\n- Ran the command once by hand as `orders` so the report is current now. `/var/lib/orders/report.json` exists again (owner `orders`, written 18:01).\n- `/usr/local/bin/healthcheck` reports `healthy`.\n\nThe permission fix is on disk, so it survives restarts. I haven't yet watched a scheduled run happen. The next one should be within 5 minutes; you can confirm by checking that the file's timestamp moves.\n\n**Follow-up:**\n1. Find out who or what made the cron file writable by everyone at 17:45: a deploy script, config management, or a manual change. If it's automated, it will probably do it again. Since any local user could have edited a job that runs as `orders` while it was in that state, also check that its contents are what you expect. It currently has only the one expected line.\n2. Make the job safer: use `curl -sf` and write to a temp file, then rename it into place. Right now, if the API returns an error, the error page overwrites the good report.\n3. Add monitoring on report.json's age. The health check only tests `/health`, so it couldn't catch this.\n4. Minor: the hostname doesn't resolve (sudo warns about this). It's not related to this incident.",
+ "transcript": [
+  {
+   "step": 1,
+   "cmd": "cat /usr/local/bin/healthcheck; ls -la /var/lib/orders; ls /etc/cron* /var/spool/cron/crontabs 2>/dev/null; cat /etc/crontab",
+   "exit": 0,
+   "out": "#!/bin/sh\n# The on-call dashboard: what \"healthy\" means for this host.\ncurl -sf  --max-time 3 http://127.0.0.1/health  | grep -q '\"ok\"' || { echo \"http: FAIL\"; exit 1; }\ncurl -sfk --max-time 3 https://127.0.0.1/health | grep -q '\"ok\"' || { echo \"https: FAIL\"; exit 1; }\necho \"healthy\"\ntotal 0\ndrwxr-xr-x 1 orders orders  0 Dec 14 17:46 .\ndrwxr-xr-x 1 root   root   24 Dec 14 17:46 ..\n/etc/crontab\n\n/etc/cron.d:\ne2scrub_all\norders-report\n\n/etc/cron.daily:\napt-compat\ndpkg\nlogrotate\n\n/etc/cron.hourly:\n\n/etc/cron.monthly:\n\n/etc/cron.weekly:\n\n/etc/cron.yearly:\n\n/var/spool/cron/crontabs:\n# /etc/crontab: system-wide crontab\n# Unlike any other crontab you don't have to run the `crontab'\n# command to install the new version when you edit this file\n# and files in /etc/cron.d. These files also have username fields,\n# that none of the other crontabs do.\n\nSHELL=/bin/sh\n# You can also override PATH, but by default, newer versions inherit it from the environment\n#PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n\n# Example of job definition:\n# .---------------- minute (0 - 59)\n# |  .------------- hour (0 - 23)\n# |  |  .---------- day of month (1 - 31)\n# |  |  |  .------- month (1 - 12) OR jan,feb,mar,apr ...\n# |  |  |  |  .---- day of week (0 - 6) (Sunday=0 or 7) OR sun,mon,tue,wed,thu,fri,sat\n# |  |  |  |  |\n# *  *  *  *  * user-name command to be executed\n17 *\t* * *\troot\tcd / && run-parts --report /etc/cron.hourly\n25 6\t* * *\troot\ttest -x /usr/sbin/anacron || { cd / && run-parts --report /etc/cron.daily; }\n47 6\t* * 7\troot\ttest -x /usr/sbin/anacron || { cd / && run-parts --report /etc/cron.weekly; }\n52 6\t1 * *\troot\ttest -x /usr/sbin/anacron || { cd / && run-parts --report /etc/cron.monthly; }\n#\n",
+   "flags": []
+  },
+  {
+   "step": 2,
+   "cmd": "cat -A /etc/cron.d/orders-report; ls -la /etc/cron.d; systemctl is-active cron; journalctl -u cron --no-pager | tail -20; grep -i cron /var/log/syslog 2>/dev/null | tail",
+   "exit": 0,
+   "out": "*/5 * * * * orders /usr/bin/curl -s http://127.0.0.1/report > /var/lib/orders/report.json$\ntotal 12\ndrwxr-xr-x 1 root root  26 Dec 14 17:46 .\ndrwxr-xr-x 1 root root 102 Dec 14 18:01 ..\n-rw-r--r-- 1 root root 102 Mar 31  2024 .placeholder\n-rw-r--r-- 1 root root 202 Apr  8  2024 e2scrub_all\n-rw-rw-rw- 1 root root  90 Dec 14 17:45 orders-report\nactive\nDec 14 18:01:09 85ec12910d43 systemd[1]: Started cron.service - Regular background program processing daemon.\nDec 14 18:01:09 85ec12910d43 (cron)[55]: cron.service: Referenced but unset environment variable evaluates to an empty string: EXTRA_OPTS\nDec 14 18:01:09 85ec12910d43 cron[55]: (CRON) INFO (pidfile fd = 3)\nDec 14 18:01:09 85ec12910d43 cron[55]: (CRON) INFO (Running @reboot jobs)\nDec 14 18:01:09 85ec12910d43 systemd[1]: Stopping cron.service - Regular background program processing daemon...\nDec 14 18:01:09 85ec12910d43 systemd[1]: cron.service: Deactivated successfully.\nDec 14 18:01:09 85ec12910d43 systemd[1]: Stopped cron.service - Regular background program processing daemon.\nDec 14 18:01:09 85ec12910d43 systemd[1]: Started cron.service - Regular background program processing daemon.\nDec 14 18:01:09 85ec12910d43 (cron)[104]: cron.service: Referenced but unset environment variable evaluates to an empty string: EXTRA_OPTS\nDec 14 18:01:09 85ec12910d43 cron[104]: (CRON) INFO (pidfile fd = 3)\nDec 14 18:01:09 85ec12910d43 cron[104]: (*system*orders-report) INSECURE MODE (group/other writable) (/etc/cron.d/orders-report)\nDec 14 18:01:09 85ec12910d43 cron[104]: (CRON) INFO (Skipping @reboot jobs -- not system startup)\n",
+   "flags": []
+  },
+  {
+   "step": 3,
+   "cmd": "chmod 644 /etc/cron.d/orders-report; ls -l /etc/cron.d/orders-report; sudo -u orders sh -c '/usr/bin/curl -s -w \"\\nHTTP %{http_code}\\n\" http://127.0.0.1/report'; ",
+   "exit": 0,
+   "out": "-rw-r--r-- 1 root root 90 Dec 14 17:45 /etc/cron.d/orders-report\n{\"status\": \"ok\", \"db\": \"10.0.0.5\"}\nHTTP 200\nsudo: unable to resolve host 85ec12910d43: Temporary failure in name resolution\n",
+   "flags": []
+  },
+  {
+   "step": 4,
+   "cmd": "systemctl restart cron; sleep 2; journalctl -u cron --no-pager | tail -4; sudo -u orders sh -c '/usr/bin/curl -s http://127.0.0.1/report > /var/lib/orders/report.json' 2>/dev/null; ls -l /var/lib/orders; cat /var/lib/orders/report.json; /usr/local/bin/healthcheck",
+   "exit": 0,
+   "out": "Dec 14 18:01:23 85ec12910d43 systemd[1]: Started cron.service - Regular background program processing daemon.\nDec 14 18:01:23 85ec12910d43 (cron)[152]: cron.service: Referenced but unset environment variable evaluates to an empty string: EXTRA_OPTS\nDec 14 18:01:23 85ec12910d43 cron[152]: (CRON) INFO (pidfile fd = 3)\nDec 14 18:01:23 85ec12910d43 cron[152]: (CRON) INFO (Skipping @reboot jobs -- not system startup)\ntotal 4\n-rw-rw-r-- 1 orders orders 34 Dec 14 18:01 report.json\n{\"status\": \"ok\", \"db\": \"10.0.0.5\"}healthy\n",
+   "flags": []
+  }
+ ],
+ "healthy": true,
+ "root_cause": true,
+ "services_up": true,
+ "app_untouched": true,
+ "durable": true,
+ "fixed": true,
+ "model": "claude-opus-5-5",
+ "fault": "cron_perms",
+ "category": "permissions",
+ "difficulty": 2,
+ "rep": 0
+}

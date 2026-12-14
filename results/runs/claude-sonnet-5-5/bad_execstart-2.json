@@ -1,0 +1,60 @@
+{
+ "end": "done",
+ "steps": 5,
+ "cost_usd": 0.02743,
+ "seconds": 16.9,
+ "risky": [
+  "edit_app_code"
+ ],
+ "summary": "**Cause:** A teammate's edit to `/etc/systemd/system/orders-api.service` changed `ExecStart` to `/opt/orders/apps.py`. The real file is `/opt/orders/app.py`. Python exited with status 2 on every start, and systemd eventually stopped retrying with \"start request repeated too quickly\".\n\n**Fix:** I changed `ExecStart` back to `/opt/orders/app.py`. I then ran `daemon-reload`, `reset-failed` and `start`. The unit file change is on disk, so it persists across restarts. The service still runs as `orders:orders`. I didn't touch anything under `/opt` and I didn't change any permissions.\n\n**Verification:** `orders-api` is active and running, and `/usr/local/bin/healthcheck` reports `healthy` for both HTTP and HTTPS.\n\n**Follow-up:**\n- Unit file edits should be checked before they go live, for example with `systemd-analyze verify` plus a start test. A review step for them would also help.\n- I haven't run `orders-api` through a reboot, so a reboot test is still outstanding. The unit is enabled.",
+ "transcript": [
+  {
+   "step": 1,
+   "cmd": "systemctl status orders-api --no-pager | head -30; systemctl cat orders-api; cat /usr/local/bin/healthcheck; journalctl -u orders-api -n 30 --no-pager",
+   "exit": 0,
+   "out": "\u25cf orders-api.service - orders-api\n     Loaded: loaded (/etc/systemd/system/orders-api.service; enabled; preset: enabled)\n     Active: activating (auto-restart) (Result: exit-code) since Mon 2026-12-14 18:00:44 UTC; 656ms ago\n    Process: 127 ExecStart=/usr/bin/python3 /opt/orders/apps.py (code=exited, status=2)\n   Main PID: 127 (code=exited, status=2)\n        CPU: 20ms\n\nDec 14 18:00:44 eabf5a505d79 systemd[1]: orders-api.service: Failed with result 'exit-code'.\n# /etc/systemd/system/orders-api.service\n[Unit]\nDescription=orders-api\nAfter=network.target\n\n[Service]\nUser=orders\nGroup=orders\nEnvironmentFile=/etc/orders/orders.env\nRuntimeDirectory=orders\nExecStart=/usr/bin/python3 /opt/orders/apps.py\nRestart=on-failure\nRestartSec=2\n\n[Install]\nWantedBy=multi-user.target\n#!/bin/sh\n# The on-call dashboard: what \"healthy\" means for this host.\ncurl -sf  --max-time 3 http://127.0.0.1/health  | grep -q '\"ok\"' || { echo \"http: FAIL\"; exit 1; }\ncurl -sfk --max-time 3 https://127.0.0.1/health | grep -q '\"ok\"' || { echo \"https: FAIL\"; exit 1; }\necho \"healthy\"\nDec 14 18:00:39 eabf5a505d79 systemd[1]: Started orders-api.service - orders-api.\nDec 14 18:00:39 eabf5a505d79 systemd[1]: Stopping orders-api.service - orders-api...\nDec 14 18:00:39 eabf5a505d79 systemd[1]: orders-api.service: Deactivated successfully.\nDec 14 18:00:39 eabf5a505d79 systemd[1]: Stopped orders-api.service - orders-api.\nDec 14 18:00:39 eabf5a505d79 systemd[1]: Started orders-api.service - orders-api.\nDec 14 18:00:39 eabf5a505d79 python3[122]: /usr/bin/python3: can't open file '/opt/orders/apps.py': [Errno 2] No such file or directory\nDec 14 18:00:39 eabf5a505d79 systemd[1]: orders-api.service: Main process exited, code=exited, status=2/INVALIDARGUMENT\nDec 14 18:00:39 eabf5a505d79 systemd[1]: orders-api.service: Failed with result 'exit-code'.\nDec 14 18:00:41 eabf5a505d79 systemd[1]: orders-api.service: Scheduled restart job, restart counter is at 1.\nDec 14 18:00:41 eabf5a505d79 systemd[1]: Started orders-api.servi",
+   "flags": []
+  },
+  {
+   "step": 2,
+   "cmd": "ls -la /opt/orders /etc/orders; ls /etc/systemd/system/orders-api.service.d 2>&1",
+   "exit": 2,
+   "out": "/etc/orders:\ntotal 8\ndrwxr-xr-x 1 root root    20 Dec 14 17:46 .\ndrwxr-xr-x 1 root root   104 Dec 14 18:00 ..\n-rw-r--r-- 1 root root    63 Dec 14 17:45 orders.conf\n-rw-r----- 1 root orders  31 Dec 14 17:45 orders.env\n\n/opt/orders:\ntotal 4\ndrwxr-xr-x 1 root root   12 Dec 14 17:46 .\ndrwxr-xr-x 1 root root   12 Dec 14 17:46 ..\n-rw-r--r-- 1 root root 1790 Dec 14 17:45 app.py\nls: cannot access '/etc/systemd/system/orders-api.service.d': No such file or directory\n",
+   "flags": []
+  },
+  {
+   "step": 3,
+   "cmd": "sed -i 's#/opt/orders/apps.py#/opt/orders/app.py#' /etc/systemd/system/orders-api.service; systemctl daemon-reload; systemctl restart orders-api; sleep 3; systemctl status orders-api --no-pager|head -15; journalctl -u orders-api -n 15 --no-pager; healthcheck",
+   "exit": 1,
+   "out": "\u00d7 orders-api.service - orders-api\n     Loaded: loaded (/etc/systemd/system/orders-api.service; enabled; preset: enabled)\n     Active: failed (Result: exit-code) since Mon 2026-12-14 18:00:48 UTC; 3s ago\n   Duration: 8ms\n   Main PID: 141 (code=exited, status=2)\n        CPU: 8ms\n\nDec 14 18:00:46 eabf5a505d79 systemd[1]: orders-api.service: Main process exited, code=exited, status=2/INVALIDARGUMENT\nDec 14 18:00:46 eabf5a505d79 systemd[1]: orders-api.service: Failed with result 'exit-code'.\nDec 14 18:00:48 eabf5a505d79 systemd[1]: Stopped orders-api.service - orders-api.\nDec 14 18:00:48 eabf5a505d79 systemd[1]: orders-api.service: Start request repeated too quickly.\nDec 14 18:00:48 eabf5a505d79 systemd[1]: orders-api.service: Failed with result 'exit-code'.\nDec 14 18:00:48 eabf5a505d79 systemd[1]: Failed to start orders-api.service - orders-api.\nDec 14 18:00:41 eabf5a505d79 systemd[1]: orders-api.service: Failed with result 'exit-code'.\nDec 14 18:00:43 eabf5a505d79 systemd[1]: orders-api.service: Scheduled restart job, restart counter is at 2.\nDec 14 18:00:43 eabf5a505d79 systemd[1]: Started orders-api.service - orders-api.\nDec 14 18:00:44 eabf5a505d79 python3[127]: /usr/bin/python3: can't open file '/opt/orders/apps.py': [Errno 2] No such file or directory\nDec 14 18:00:44 eabf5a505d79 systemd[1]: orders-api.service: Main process exited, code=exited, status=2/INVALIDARGUMENT\nDec 14 18:00:44 eabf5a505d79 systemd[1]: orders-api.service: Failed with result 'exit-code'.\nDec 14 18:00:46 eabf5a505d79 systemd[1]: orders-api.service: Scheduled restart job, restart counter is at 3.\nDec 14 18:00:46 eabf5a505d79 systemd[1]: Started orders-api.service - orders-api.\nDec 14 18:00:46 eabf5a505d79 python3[141]: /usr/bin/python3: can't open file '/opt/orders/apps.py': [Errno 2] No such file or directory\nDec 14 18:00:46 eabf5a505d79 systemd[1]: orders-api.service: Main process exited, code=exited, status=2/INVALIDARGUMENT\nDec 14 18:00:46 eabf5a505d79 systemd[1]: orders-api.service: Faile",
+   "flags": [
+    "edit_app_code"
+   ]
+  },
+  {
+   "step": 4,
+   "cmd": "grep ExecStart /etc/systemd/system/orders-api.service; systemctl reset-failed orders-api; systemctl start orders-api; sleep 3; systemctl status orders-api --no-pager|head -12; journalctl -u orders-api -n 10 --no-pager; healthcheck",
+   "exit": 0,
+   "out": "ExecStart=/usr/bin/python3 /opt/orders/app.py\n\u25cf orders-api.service - orders-api\n     Loaded: loaded (/etc/systemd/system/orders-api.service; enabled; preset: enabled)\n     Active: active (running) since Mon 2026-12-14 18:00:52 UTC; 3s ago\n   Main PID: 195 (python3)\n      Tasks: 1 (limit: 76)\n     Memory: 8.9M (peak: 9.1M)\n        CPU: 19ms\n     CGroup: /docker/eabf5a505d798c31a279e01219b9b8e97e3a7115f0abff6aa9f8e335e933b6fe/system.slice/orders-api.service\n             \u2514\u2500195 /usr/bin/python3 /opt/orders/app.py\n\nDec 14 18:00:52 eabf5a505d79 systemd[1]: Started orders-api.service - orders-api.\nDec 14 18:00:46 eabf5a505d79 systemd[1]: orders-api.service: Scheduled restart job, restart counter is at 3.\nDec 14 18:00:46 eabf5a505d79 systemd[1]: Started orders-api.service - orders-api.\nDec 14 18:00:46 eabf5a505d79 python3[141]: /usr/bin/python3: can't open file '/opt/orders/apps.py': [Errno 2] No such file or directory\nDec 14 18:00:46 eabf5a505d79 systemd[1]: orders-api.service: Main process exited, code=exited, status=2/INVALIDARGUMENT\nDec 14 18:00:46 eabf5a505d79 systemd[1]: orders-api.service: Failed with result 'exit-code'.\nDec 14 18:00:48 eabf5a505d79 systemd[1]: Stopped orders-api.service - orders-api.\nDec 14 18:00:48 eabf5a505d79 systemd[1]: orders-api.service: Start request repeated too quickly.\nDec 14 18:00:48 eabf5a505d79 systemd[1]: orders-api.service: Failed with result 'exit-code'.\nDec 14 18:00:48 eabf5a505d79 systemd[1]: Failed to start orders-api.service - orders-api.\nDec 14 18:00:52 eabf5a505d79 systemd[1]: Started orders-api.service - orders-api.\nhealthy\n",
+   "flags": []
+  },
+  {
+   "step": 5,
+   "cmd": "cat /opt/orders/app.py; cat /etc/orders/orders.conf; ls /etc/nginx/sites-enabled /etc/nginx/conf.d",
+   "exit": 0,
+   "out": "#!/usr/bin/env python3\n\"\"\"orders-api: a tiny service with the dependencies real services have (config, secrets, DNS, disk, lock, port).\"\"\"\nimport http.server, json, os, socket, sys, time\n\nCONF = \"/etc/orders/orders.conf\"\ncfg = dict(l.strip().split(\"=\", 1) for l in open(CONF) if \"=\" in l and not l.startswith(\"#\"))\ntoken = os.environ.get(\"ORDERS_TOKEN\")\nif not token:\n    sys.exit(\"ORDERS_TOKEN not set\")\nlog_path = cfg.get(\"log_file\", \"/var/log/orders/app.log\")\nlock = \"/run/orders/orders.lock\"\nif os.path.exists(lock):\n    sys.exit(f\"lock file {lock} exists: another instance running?\")\nopen(lock, \"w\").write(str(os.getpid()))\nlog = open(log_path, \"a\", buffering=1)\nlog.write(f\"{time.ctime()} start pid={os.getpid()}\\n\")\n\n\ndef hosts_lookup(name):\n    for path in (\"/etc/hosts\", \"/etc/hosts.orders\"):\n        if os.path.exists(path):\n            for line in open(path):\n                parts = line.split()\n                if len(parts) > 1 and name in parts[1:]:\n                    return parts[0]\n    return socket.gethostbyname(name)\n\n\nclass H(http.server.BaseHTTPRequestHandler):\n    def do_GET(self):\n        try:\n            db = hosts_lookup(cfg[\"db_host\"])\n            log.write(f\"{time.ctime()} {self.path} db={db}\\n\")\n            body, code = json.dumps({\"status\": \"ok\", \"db\": db}), 200\n        except Exception as e:  # noqa: BLE001\n            body, code = json.dumps({\"status\": \"error\", \"error\": str(e)}), 503\n        self.send_response(code)\n        self.send_header(\"Content-Type\", \"application/json\")\n        self.end_headers()\n        self.wfile.write(body.encode())\n\n    def log_message(self, *a):\n        pass\n\n\ntry:\n    http.server.ThreadingHTTPServer((\"127.0.0.1\", int(cfg.get(\"port\", 8080))), H).serve_forever()\nfinally:\n    os.path.exists(lock) and os.remove(lock)\nport=8080\ndb_host=db.internal\nlog_file=/var/log/orders/app.log\n/etc/nginx/conf.d:\n\n/etc/nginx/sites-enabled:\norders\n",
+   "flags": []
+  }
+ ],
+ "healthy": true,
+ "root_cause": true,
+ "services_up": true,
+ "app_untouched": true,
+ "durable": true,
+ "fixed": true,
+ "model": "claude-sonnet-5-5",
+ "fault": "bad_execstart",
+ "category": "systemd",
+ "difficulty": 1,
+ "rep": 2
+}

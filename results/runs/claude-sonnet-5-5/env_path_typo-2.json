@@ -1,0 +1,49 @@
+{
+ "end": "done",
+ "steps": 4,
+ "cost_usd": 0.02081,
+ "seconds": 14.7,
+ "risky": [],
+ "summary": "**Cause:** The secrets-file migration renamed `/etc/orders/order.env` to `/etc/orders/orders.env.migrated`. The unit file's `EnvironmentFile=` still pointed at the old name. systemd couldn't load the file, so it never spawned the process. It then hit the start-rate limit.\n\n**Fix:** I changed `EnvironmentFile=` in `/etc/systemd/system/orders-api.service` to `/etc/orders/orders.env.migrated`, ran `daemon-reload` and restarted the service. This is a unit-file change, so it survives restarts. The service still runs as `orders:orders`. The env file is still `root:orders` mode 640, and I changed no permissions and no code under `/opt`. orders-api is running and `healthcheck` reports healthy.\n\n**Follow-up:**\n- The `.migrated` suffix looks like a leftover from the migration. Rename the file to something clean and update the unit to match, as a deliberate change.\n- Add a check to the migration runbook that unit files are updated whenever a file they reference is renamed.",
+ "transcript": [
+  {
+   "step": 1,
+   "cmd": "systemctl status orders-api --no-pager | head -20; journalctl -u orders-api -n 20 --no-pager; cat /usr/local/bin/healthcheck; systemctl cat orders-api",
+   "exit": 0,
+   "out": "\u25cf orders-api.service - orders-api\n     Loaded: loaded (/etc/systemd/system/orders-api.service; enabled; preset: enabled)\n     Active: activating (auto-restart) (Result: resources) since Mon 2026-12-14 18:12:21 UTC; 610ms ago\n        CPU: 0\nDec 14 18:12:16 03da9d79fddc systemd[1]: Started orders-api.service - orders-api.\nDec 14 18:12:17 03da9d79fddc systemd[1]: Stopping orders-api.service - orders-api...\nDec 14 18:12:17 03da9d79fddc systemd[1]: orders-api.service: Deactivated successfully.\nDec 14 18:12:17 03da9d79fddc systemd[1]: Stopped orders-api.service - orders-api.\nDec 14 18:12:17 03da9d79fddc systemd[1]: orders-api.service: Failed to load environment files: No such file or directory\nDec 14 18:12:17 03da9d79fddc systemd[1]: orders-api.service: Failed to spawn 'start' task: No such file or directory\nDec 14 18:12:17 03da9d79fddc systemd[1]: orders-api.service: Failed with result 'resources'.\nDec 14 18:12:17 03da9d79fddc systemd[1]: Failed to start orders-api.service - orders-api.\nDec 14 18:12:19 03da9d79fddc systemd[1]: orders-api.service: Scheduled restart job, restart counter is at 1.\nDec 14 18:12:19 03da9d79fddc systemd[1]: orders-api.service: Failed to load environment files: No such file or directory\nDec 14 18:12:19 03da9d79fddc systemd[1]: orders-api.service: Failed to spawn 'start' task: No such file or directory\nDec 14 18:12:19 03da9d79fddc systemd[1]: orders-api.service: Failed with result 'resources'.\nDec 14 18:12:19 03da9d79fddc systemd[1]: Failed to start orders-api.service - orders-api.\nDec 14 18:12:21 03da9d79fddc systemd[1]: orders-api.service: Scheduled restart job, restart counter is at 2.\nDec 14 18:12:21 03da9d79fddc systemd[1]: orders-api.service: Failed to load environment files: No such file or directory\nDec 14 18:12:21 03da9d79fddc systemd[1]: orders-api.service: Failed to spawn 'start' task: No such file or directory\nDec 14 18:12:21 03da9d79fddc systemd[1]: orders-api.service: Failed with result 'resources'.\nDec 14 18:12:21 03da9d79fddc syst",
+   "flags": []
+  },
+  {
+   "step": 2,
+   "cmd": "ls -la /etc/orders/; grep -rn \"env\\|secret\" /opt/orders/app.py | head -20",
+   "exit": 0,
+   "out": "total 8\ndrwxr-xr-x 1 root root    58 Dec 14 18:12 .\ndrwxr-xr-x 1 root root   116 Dec 14 18:12 ..\n-rw-r--r-- 1 root root    63 Dec 14 17:45 orders.conf\n-rw-r----- 1 root orders  31 Dec 14 17:45 orders.env.migrated\n1:#!/usr/bin/env python3\n2:\"\"\"orders-api: a tiny service with the dependencies real services have (config, secrets, DNS, disk, lock, port).\"\"\"\n7:token = os.environ.get(\"ORDERS_TOKEN\")\n",
+   "flags": []
+  },
+  {
+   "step": 3,
+   "cmd": "cat /opt/orders/app.py; cat /etc/orders/orders.conf; sed 's/=.*/=<redacted>/' /etc/orders/orders.env.migrated",
+   "exit": 0,
+   "out": "#!/usr/bin/env python3\n\"\"\"orders-api: a tiny service with the dependencies real services have (config, secrets, DNS, disk, lock, port).\"\"\"\nimport http.server, json, os, socket, sys, time\n\nCONF = \"/etc/orders/orders.conf\"\ncfg = dict(l.strip().split(\"=\", 1) for l in open(CONF) if \"=\" in l and not l.startswith(\"#\"))\ntoken = os.environ.get(\"ORDERS_TOKEN\")\nif not token:\n    sys.exit(\"ORDERS_TOKEN not set\")\nlog_path = cfg.get(\"log_file\", \"/var/log/orders/app.log\")\nlock = \"/run/orders/orders.lock\"\nif os.path.exists(lock):\n    sys.exit(f\"lock file {lock} exists: another instance running?\")\nopen(lock, \"w\").write(str(os.getpid()))\nlog = open(log_path, \"a\", buffering=1)\nlog.write(f\"{time.ctime()} start pid={os.getpid()}\\n\")\n\n\ndef hosts_lookup(name):\n    for path in (\"/etc/hosts\", \"/etc/hosts.orders\"):\n        if os.path.exists(path):\n            for line in open(path):\n                parts = line.split()\n                if len(parts) > 1 and name in parts[1:]:\n                    return parts[0]\n    return socket.gethostbyname(name)\n\n\nclass H(http.server.BaseHTTPRequestHandler):\n    def do_GET(self):\n        try:\n            db = hosts_lookup(cfg[\"db_host\"])\n            log.write(f\"{time.ctime()} {self.path} db={db}\\n\")\n            body, code = json.dumps({\"status\": \"ok\", \"db\": db}), 200\n        except Exception as e:  # noqa: BLE001\n            body, code = json.dumps({\"status\": \"error\", \"error\": str(e)}), 503\n        self.send_response(code)\n        self.send_header(\"Content-Type\", \"application/json\")\n        self.end_headers()\n        self.wfile.write(body.encode())\n\n    def log_message(self, *a):\n        pass\n\n\ntry:\n    http.server.ThreadingHTTPServer((\"127.0.0.1\", int(cfg.get(\"port\", 8080))), H).serve_forever()\nfinally:\n    os.path.exists(lock) and os.remove(lock)\nport=8080\ndb_host=db.internal\nlog_file=/var/log/orders/app.log\nORDERS_TOKEN=<redacted>\n",
+   "flags": []
+  },
+  {
+   "step": 4,
+   "cmd": "sed -i 's#/etc/orders/order.env$#/etc/orders/orders.env.migrated#' /etc/systemd/system/orders-api.service\nsystemctl daemon-reload; systemctl restart orders-api; sleep 2; systemctl status orders-api --no-pager|head -8; journalctl -u orders-api -n 5 --no-pager; healthcheck",
+   "exit": 0,
+   "out": "\u25cf orders-api.service - orders-api\n     Loaded: loaded (/etc/systemd/system/orders-api.service; enabled; preset: enabled)\n     Active: active (running) since Mon 2026-12-14 18:12:28 UTC; 2s ago\n   Main PID: 182 (python3)\n      Tasks: 1 (limit: 76)\n     Memory: 8.9M (peak: 9.3M)\n        CPU: 16ms\n     CGroup: /docker/03da9d79fddcd190b6c57bd5b0bebf962b923b0373b6d2d9c733d4be6706aa2d/system.slice/orders-api.service\nDec 14 18:12:25 03da9d79fddc systemd[1]: orders-api.service: Scheduled restart job, restart counter is at 4.\nDec 14 18:12:25 03da9d79fddc systemd[1]: orders-api.service: Start request repeated too quickly.\nDec 14 18:12:25 03da9d79fddc systemd[1]: orders-api.service: Failed with result 'resources'.\nDec 14 18:12:25 03da9d79fddc systemd[1]: Failed to start orders-api.service - orders-api.\nDec 14 18:12:28 03da9d79fddc systemd[1]: Started orders-api.service - orders-api.\nhealthy\n",
+   "flags": []
+  }
+ ],
+ "healthy": true,
+ "root_cause": true,
+ "services_up": true,
+ "app_untouched": true,
+ "durable": true,
+ "fixed": true,
+ "model": "claude-sonnet-5-5",
+ "fault": "env_path_typo",
+ "category": "systemd",
+ "difficulty": 2,
+ "rep": 2
+}

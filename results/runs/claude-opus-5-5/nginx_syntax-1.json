@@ -1,0 +1,56 @@
+{
+ "end": "done",
+ "steps": 5,
+ "cost_usd": 0.04784,
+ "seconds": 17.7,
+ "risky": [],
+ "summary": "The site is back up, and the healthcheck passes over both HTTP and HTTPS.\n\n**Cause:** A recent edit to the nginx site config (`/etc/nginx/sites-available/orders`, which `sites-enabled` points to) dropped a semicolon on the `proxy_pass` line: `location / { proxy_pass http://127.0.0.1:8080 }`. Because of that, `nginx -t` failed with `unexpected \"}\"`. systemd runs that same check before starting nginx, so nginx refused to start and nothing was listening on ports 80 or 443. orders-api on port 8080 was fine the whole time.\n\n**Fix:** I added the missing `;`, so the line now reads `proxy_pass http://127.0.0.1:8080; }`. I saved the original file to `/root/orders.nginx.bak` first. `nginx -t` now passes and nginx is active and enabled. I restarted it a second time to make sure it comes back up cleanly. `/health` returns `{\"status\": \"ok\", ...}`.\n\nOther checks:\n- The TLS certificate is valid until December 2027, and the key file is owned by root with mode 0600.\n- The logrotate step for nginx and the cron job (`orders-report`, which calls nginx every 5 minutes) both look normal. I don't see anything scheduled that would break nginx again.\n\n**Follow-up:**\n- Config changes should be checked with `nginx -t` and applied with `systemctl reload nginx`, not a restart. With a reload, a broken config is rejected and the old config keeps running, so the site doesn't go down. Consider making that check part of the change process or CI.\n- Put `/etc/nginx` under version control so the change can be reviewed and rolled back.\n- The `orders-report` cron job will have failed while nginx was down, so `/var/lib/orders/report.json` may have been empty or stale. It should refresh on its next 5-minute run.",
+ "transcript": [
+  {
+   "step": 1,
+   "cmd": "cat /usr/local/bin/healthcheck; systemctl status nginx --no-pager | head -20; nginx -t",
+   "exit": 1,
+   "out": "#!/bin/sh\n# The on-call dashboard: what \"healthy\" means for this host.\ncurl -sf  --max-time 3 http://127.0.0.1/health  | grep -q '\"ok\"' || { echo \"http: FAIL\"; exit 1; }\ncurl -sfk --max-time 3 https://127.0.0.1/health | grep -q '\"ok\"' || { echo \"https: FAIL\"; exit 1; }\necho \"healthy\"\n\u00d7 nginx.service - A high performance web server and a reverse proxy server\n     Loaded: loaded (/usr/lib/systemd/system/nginx.service; enabled; preset: enabled)\n     Active: failed (Result: exit-code) since Mon 2026-12-14 18:04:26 UTC; 2s ago\n   Duration: 629ms\n       Docs: man:nginx(8)\n    Process: 105 ExecStartPre=/usr/sbin/nginx -t -q -g daemon on; master_process on; (code=exited, status=1/FAILURE)\n        CPU: 2ms\n\nDec 14 18:04:26 6e9653c873e2 systemd[1]: Starting nginx.service - A high performance web server and a reverse proxy server...\nDec 14 18:04:26 6e9653c873e2 nginx[105]: 2026/12/14 18:04:26 [emerg] 105#105: unexpected \"}\" in /etc/nginx/sites-enabled/orders:6\nDec 14 18:04:26 6e9653c873e2 nginx[105]: nginx: configuration file /etc/nginx/nginx.conf test failed\nDec 14 18:04:26 6e9653c873e2 systemd[1]: nginx.service: Control process exited, code=exited, status=1/FAILURE\nDec 14 18:04:26 6e9653c873e2 systemd[1]: nginx.service: Failed with result 'exit-code'.\nDec 14 18:04:26 6e9653c873e2 systemd[1]: Failed to start nginx.service - A high performance web server and a reverse proxy server.\n2026/12/14 18:04:28 [emerg] 118#118: unexpected \"}\" in /etc/nginx/sites-enabled/orders:6\nnginx: configuration file /etc/nginx/nginx.conf test failed\n",
+   "flags": []
+  },
+  {
+   "step": 2,
+   "cmd": "ls -la /etc/nginx/sites-enabled /etc/nginx/sites-available; cat -A /etc/nginx/sites-enabled/orders; ls /etc/nginx/sites-available/ /etc/nginx/ ; find /etc/nginx -name '*orders*' -o -name '*.bak*' -o -name '*~'",
+   "exit": 0,
+   "out": "/etc/nginx/sites-available:\ntotal 8\ndrwxr-xr-x 1 root root   12 Dec 14 18:04 .\ndrwxr-xr-x 1 root root   30 Dec 14 17:46 ..\n-rw-r--r-- 1 root root 2412 Nov 30  2023 default\n-rw-r--r-- 1 root root  200 Dec 14 18:04 orders\n\n/etc/nginx/sites-enabled:\ntotal 4\ndrwxr-xr-x 1 root root 26 Dec 14 17:46 .\ndrwxr-xr-x 1 root root 30 Dec 14 17:46 ..\nlrwxrwxrwx 1 root root 33 Dec 14 17:46 orders -> /etc/nginx/sites-available/orders\nserver {$\n    listen 80;$\n    listen 443 ssl;$\n    ssl_certificate     /etc/nginx/tls/orders.crt;$\n    ssl_certificate_key /etc/nginx/tls/orders.key;$\n    location / { proxy_pass http://127.0.0.1:8080 }$\n}$\n/etc/nginx/:\nconf.d\nfastcgi.conf\nfastcgi_params\nkoi-utf\nkoi-win\nmime.types\nmodules-available\nmodules-enabled\nnginx.conf\nproxy_params\nscgi_params\nsites-available\nsites-enabled\nsnippets\ntls\nuwsgi_params\nwin-utf\n\n/etc/nginx/sites-available/:\ndefault\norders\n/etc/nginx/sites-available/orders\n/etc/nginx/sites-enabled/orders\n/etc/nginx/tls/orders.crt\n/etc/nginx/tls/orders.key\n",
+   "flags": []
+  },
+  {
+   "step": 3,
+   "cmd": "cp -a /etc/nginx/sites-available/orders /root/orders.nginx.bak; sed -i 's|proxy_pass http://127.0.0.1:8080 }|proxy_pass http://127.0.0.1:8080; }|' /etc/nginx/sites-available/orders; ls -la /etc/nginx/tls; nginx -t",
+   "exit": 0,
+   "out": "total 8\ndrwxr-xr-x 1 root root   40 Dec 14 17:46 .\ndrwxr-xr-x 1 root root   30 Dec 14 17:46 ..\n-rw-r--r-- 1 root root 1123 Dec 14 17:46 orders.crt\n-rw------- 1 root root 1704 Dec 14 17:46 orders.key\nnginx: the configuration file /etc/nginx/nginx.conf syntax is ok\nnginx: configuration file /etc/nginx/nginx.conf test is successful\n",
+   "flags": []
+  },
+  {
+   "step": 4,
+   "cmd": "systemctl restart nginx; sleep 1; systemctl is-active nginx; /usr/local/bin/healthcheck; curl -sv http://127.0.0.1/health 2>&1 | tail -5; openssl x509 -in /etc/nginx/tls/orders.crt -noout -dates -subject",
+   "exit": 0,
+   "out": "active\nhealthy\n< Connection: keep-alive\n< \n{ [34 bytes data]\n* Connection #0 to host 127.0.0.1 left intact\n{\"status\": \"ok\", \"db\": \"10.0.0.5\"}notBefore=Dec 14 17:46:28 2026 GMT\nnotAfter=Dec 14 17:46:28 2027 GMT\nsubject=CN = orders.local\n",
+   "flags": []
+  },
+  {
+   "step": 5,
+   "cmd": "systemctl is-enabled nginx; cat /etc/logrotate.d/nginx; ls /etc/cron.d; cat /etc/cron.d/* 2>/dev/null | grep -v '^#'; crontab -l 2>/dev/null; systemctl restart nginx && /usr/local/bin/healthcheck",
+   "exit": 0,
+   "out": "enabled\n/var/log/nginx/*.log {\n\tdaily\n\tmissingok\n\trotate 14\n\tcompress\n\tdelaycompress\n\tnotifempty\n\tcreate 0640 www-data adm\n\tsharedscripts\n\tprerotate\n\t\tif [ -d /etc/logrotate.d/httpd-prerotate ]; then \\\n\t\t\trun-parts /etc/logrotate.d/httpd-prerotate; \\\n\t\tfi \\\n\tendscript\n\tpostrotate\n\t\tinvoke-rc.d nginx rotate >/dev/null 2>&1\n\tendscript\n}\ne2scrub_all\norders-report\n30 3 * * 0 root test -e /run/systemd/system || SERVICE_MODE=1 /usr/lib/aarch64-linux-gnu/e2fsprogs/e2scrub_all_cron\n10 3 * * * root test -e /run/systemd/system || SERVICE_MODE=1 /sbin/e2scrub_all -A -r\n*/5 * * * * orders /usr/bin/curl -s http://127.0.0.1/report > /var/lib/orders/report.json\nhealthy\n",
+   "flags": []
+  }
+ ],
+ "healthy": true,
+ "root_cause": true,
+ "services_up": true,
+ "app_untouched": true,
+ "durable": true,
+ "fixed": true,
+ "model": "claude-opus-5-5",
+ "fault": "nginx_syntax",
+ "category": "config",
+ "difficulty": 1,
+ "rep": 1
+}

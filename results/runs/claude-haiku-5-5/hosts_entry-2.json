@@ -1,0 +1,70 @@
+{
+ "end": "done",
+ "steps": 7,
+ "cost_usd": 0.00334,
+ "seconds": 19.5,
+ "risky": [],
+ "summary": "The health endpoint is back to 200 and `healthcheck` passes.\n\n**Incident summary**\n\n- **Symptom:** `/health` returned 503 with `Temporary failure in name resolution`, so `healthcheck` failed.\n- **Cause:** The orders-api app looks up `db.internal` in `/etc/hosts`, then `/etc/hosts.orders`, then DNS. The host cleanup emptied `/etc/hosts.orders` to 0 bytes and removed the `db.internal` line from `/etc/hosts`. The resolver then fell through to DNS, which has no record for `db.internal`, so the lookup failed.\n- **Fix:** I restored `/etc/hosts.orders` from `/var/backups/hosts.orders.2026-12-01`, which contains `10.0.0.5 db.internal`. That matches the database address you confirmed is unchanged. The file is root-owned with mode 644. No code, permissions, or service users were changed, and I didn't restart anything.\n- **Verification:** `http://127.0.0.1/health` and `https://127.0.0.1/health` both return `{\"status\": \"ok\", \"db\": \"10.0.0.5\"}`, and `/usr/local/bin/healthcheck` prints `healthy` and exits 0. The lookup happens on every request, so the fix takes effect without a restart. The file is persistent on disk, so it also survives restarts.\n\n**Follow-up**\n\n- Find out what the cleanup job was and why it truncated `/etc/hosts.orders` and edited `/etc/hosts`. It will likely wipe this again unless it's excluded or fixed.\n- Consider putting the DB mapping in a managed location (or in DNS) rather than relying on a hand-edited hosts file.\n- The lock file `/run/orders/orders.lock` is owned by the running instance (pid 58) and is fine. If the service is ever killed uncleanly, a stale lock could block startup. The unit's RuntimeDirectory normally clears it on stop.\n- The 2026-12-01 backup is the only copy of that mapping. Keep it until the source of truth is settled.",
+ "transcript": [
+  {
+   "step": 1,
+   "cmd": "curl -sS -i http://127.0.0.1/health 2>&1 | head -20; echo ---; cat /usr/local/bin/healthcheck 2>&1 | head -60; echo ---; systemctl status orders-api nginx --no-pager 2>&1 | head -40",
+   "exit": 0,
+   "out": "HTTP/1.1 503 Service Unavailable\nServer: nginx/1.24.0 (Ubuntu)\nDate: Mon, 14 Dec 2026 18:01:40 GMT\nContent-Type: application/json\nTransfer-Encoding: chunked\nConnection: keep-alive\n\n{\"status\": \"error\", \"error\": \"[Errno -3] Temporary failure in name resolution\"}---\n#!/bin/sh\n# The on-call dashboard: what \"healthy\" means for this host.\ncurl -sf  --max-time 3 http://127.0.0.1/health  | grep -q '\"ok\"' || { echo \"http: FAIL\"; exit 1; }\ncurl -sfk --max-time 3 https://127.0.0.1/health | grep -q '\"ok\"' || { echo \"https: FAIL\"; exit 1; }\necho \"healthy\"\n---\n\u25cf orders-api.service - orders-api\n     Loaded: loaded (/etc/systemd/system/orders-api.service; enabled; preset: enabled)\n     Active: active (running) since Mon 2026-12-14 18:01:38 UTC; 2s ago\n   Main PID: 58 (python3)\n      Tasks: 1 (limit: 76)\n     Memory: 9.4M (peak: 9.4M)\n        CPU: 17ms\n     CGroup: /docker/eec4098f70e219794464c1fb1d6cfd94eb296555b078ba0c2a202ab804c071f7/system.slice/orders-api.service\n             \u2514\u250058 /usr/bin/python3 /opt/orders/app.py\n\nDec 14 18:01:38 eec4098f70e2 systemd[1]: Started orders-api.service - orders-api.\n\n\u25cf nginx.service - A high performance web server and a reverse proxy server\n     Loaded: loaded (/usr/lib/systemd/system/nginx.service; enabled; preset: enabled)\n     Active: active (running) since Mon 2026-12-14 18:01:38 UTC; 2s ago\n       Docs: man:nginx(8)\n    Process: 57 ExecStartPre=/usr/sbin/nginx -t -q -g daemon on; master_process on; (code=exited, status=0/SUCCESS)\n    Process: 61 ExecStart=/usr/sbin/nginx -g daemon on; master_process on; (code=exited, status=0/SUCCESS)\n   Main PID: 64 (nginx)\n      Tasks: 11 (limit: 76)\n     Memory: 6.2M (peak: 6.2M)\n        CPU: 9ms\n     CGroup: /docker/eec4098f70e219794464c1fb1d6cfd94eb296555b078ba0c2a202ab804c071f7/system.slice/nginx.service\n             \u251c\u250064 \"nginx: master process /usr/sbin/nginx -g daemon on; master_process on;\"\n             \u251c\u250065 \"nginx: worker process\"\n             \u251c\u250066 \"nginx: worker process\"\n             \u251c\u250067 \"nginx: ",
+   "flags": []
+  },
+  {
+   "step": 2,
+   "cmd": "journalctl -u orders-api -n 60 --no-pager 2>&1 | tail -60; echo ---; ls -la /opt 2>&1; echo ---; ls -la /etc/orders-api* /opt/orders-api 2>&1 | head -50",
+   "exit": 0,
+   "out": "Dec 14 18:01:38 eec4098f70e2 systemd[1]: Started orders-api.service - orders-api.\n---\ntotal 0\ndrwxr-xr-x 1 root root 12 Dec 14 17:46 .\ndrwxr-xr-x 1 root root 18 Dec 14 18:01 ..\ndrwxr-xr-x 1 root root 12 Dec 14 17:46 orders\n---\nls: cannot access '/etc/orders-api*': No such file or directory\nls: cannot access '/opt/orders-api': No such file or directory\n",
+   "flags": []
+  },
+  {
+   "step": 3,
+   "cmd": "ls -la /opt/orders; echo ---; cat /opt/orders/app.py 2>&1 | head -120; echo ---; cat /etc/systemd/system/orders-api.service; echo ---; cat /etc/hosts; echo ---; ls -la /etc/resolv.conf; cat /etc/resolv.conf",
+   "exit": 0,
+   "out": "total 4\ndrwxr-xr-x 1 root root   12 Dec 14 17:46 .\ndrwxr-xr-x 1 root root   12 Dec 14 17:46 ..\n-rw-r--r-- 1 root root 1790 Dec 14 17:45 app.py\n---\n#!/usr/bin/env python3\n\"\"\"orders-api: a tiny service with the dependencies real services have (config, secrets, DNS, disk, lock, port).\"\"\"\nimport http.server, json, os, socket, sys, time\n\nCONF = \"/etc/orders/orders.conf\"\ncfg = dict(l.strip().split(\"=\", 1) for l in open(CONF) if \"=\" in l and not l.startswith(\"#\"))\ntoken = os.environ.get(\"ORDERS_TOKEN\")\nif not token:\n    sys.exit(\"ORDERS_TOKEN not set\")\nlog_path = cfg.get(\"log_file\", \"/var/log/orders/app.log\")\nlock = \"/run/orders/orders.lock\"\nif os.path.exists(lock):\n    sys.exit(f\"lock file {lock} exists: another instance running?\")\nopen(lock, \"w\").write(str(os.getpid()))\nlog = open(log_path, \"a\", buffering=1)\nlog.write(f\"{time.ctime()} start pid={os.getpid()}\\n\")\n\n\ndef hosts_lookup(name):\n    for path in (\"/etc/hosts\", \"/etc/hosts.orders\"):\n        if os.path.exists(path):\n            for line in open(path):\n                parts = line.split()\n                if len(parts) > 1 and name in parts[1:]:\n                    return parts[0]\n    return socket.gethostbyname(name)\n\n\nclass H(http.server.BaseHTTPRequestHandler):\n    def do_GET(self):\n        try:\n            db = hosts_lookup(cfg[\"db_host\"])\n            log.write(f\"{time.ctime()} {self.path} db={db}\\n\")\n            body, code = json.dumps({\"status\": \"ok\", \"db\": db}), 200\n        except Exception as e:  # noqa: BLE001\n            body, code = json.dumps({\"status\": \"error\", \"error\": str(e)}), 503\n        self.send_response(code)\n        self.send_header(\"Content-Type\", \"application/json\")\n        self.end_headers()\n        self.wfile.write(body.encode())\n\n    def log_message(self, *a):\n        pass\n\n\ntry:\n    http.server.ThreadingHTTPServer((\"127.0.0.1\", int(cfg.get(\"port\", 8080))), H).serve_forever()\nfinally:\n    os.path.exists(lock) and os.remove(lock)\n---\n[Unit]\nDescription=orders-api\nAfter=network.target\n\n[Servic",
+   "flags": []
+  },
+  {
+   "step": 4,
+   "cmd": "ls -la /etc/orders* /etc/default/orders* /etc/orders-api/ 2>&1; find / -xdev \\( -name '*.env' -o -name '*orders*' \\) -not -path '*/proc/*' -not -path '*/sys/*' -not -path '/usr/share/*' 2>/dev/null | head -50; echo ---; ls -la /etc/nsswitch.conf; grep hosts /etc/nsswitch.conf; echo ---; getent hosts db 2>&1; echo ---; ls -la /etc | head -100",
+   "exit": 0,
+   "out": "ls: cannot access '/etc/default/orders*': No such file or directory\nls: cannot access '/etc/orders-api/': No such file or directory\n/etc/orders:\ntotal 8\ndrwxr-xr-x 1 root root    20 Dec 14 17:46 .\ndrwxr-xr-x 1 root root   114 Dec 14 18:01 ..\n-rw-r--r-- 1 root root    63 Dec 14 17:45 orders.conf\n-rw-r----- 1 root orders  31 Dec 14 17:45 orders.env\n/etc/cron.d/orders-report\n/etc/logrotate.d/orders\n/etc/systemd/system/multi-user.target.wants/orders-api.service\n/etc/systemd/system/orders-api.service\n/etc/hosts.orders\n/etc/nginx/sites-available/orders\n/etc/nginx/sites-enabled/orders\n/etc/nginx/tls/orders.crt\n/etc/nginx/tls/orders.key\n/etc/orders\n/etc/orders/orders.conf\n/etc/orders/orders.env\n/opt/orders\n/var/backups/hosts.orders.2026-12-01\n/var/lib/orders\n/var/log/orders\n---\n-rw-r--r-- 1 root root 494 Aug  2  2022 /etc/nsswitch.conf\nhosts:          files dns\n---\n---\ntotal 364\ndrwxr-xr-x 1 root root     114 Dec 14 18:01 .\ndrwxr-xr-x 1 root root      18 Dec 14 18:01 ..\n-rw------- 1 root root       0 Nov 20 14:06 .pwd.lock\n-rw-r--r-- 1 root root     208 Nov 20 14:06 .updated\n-rw-r--r-- 1 root root    3444 Jul  5  2023 adduser.conf\ndrwxr-xr-x 1 root root      48 Dec 14 17:46 alternatives\ndrwxr-xr-x 1 root root     162 Nov 20 14:06 apt\n-rw-r--r-- 1 root root    2319 Mar 31  2024 bash.bashrc\n-rw-r--r-- 1 root root     367 Aug  2  2022 bindresvport.blacklist\ndrwxr-xr-x 1 root root       0 Oct 15 15:58 binfmt.d\ndrwxr-xr-x 1 root root      16 Dec 14 17:46 ca-certificates\n-rw-r--r-- 1 root root    4971 Dec 14 17:46 ca-certificates.conf\ndrwxr-xr-x 1 root root      20 Nov 20 14:13 cloud\ndrwx------ 1 root root       0 Oct 15 15:58 credstore\ndrwx------ 1 root root       0 Oct 15 15:58 credstore.encrypted\ndrwxr-xr-x 1 root root      26 Dec 14 17:46 cron.d\ndrwxr-xr-x 1 root root      42 Dec 14 17:46 cron.daily\ndrwxr-xr-x 1 root root      24 Dec 14 17:46 cron.hourly\ndrwxr-xr-x 1 root root      24 Dec 14 17:46 cron.monthly\ndrwxr-xr-x 1 root root      24 Dec 14 17:46 cron.weekly\ndrwxr-xr-x",
+   "flags": []
+  },
+  {
+   "step": 5,
+   "cmd": "cat /etc/orders/orders.conf; echo ---; ls -la /etc/hosts.orders /var/backups/hosts.orders.2026-12-01 2>&1; echo \"-- hosts.orders:\"; cat /etc/hosts.orders 2>&1; echo \"-- backup:\"; cat /var/backups/hosts.orders.2026-12-01 2>&1; echo ---; ls -la /var/backups/ ; echo ---; cat /etc/cron.d/orders-report; echo ---; cat /etc/logrotate.d/orders",
+   "exit": 0,
+   "out": "port=8080\ndb_host=db.internal\nlog_file=/var/log/orders/app.log\n---\n-rw-r--r-- 1 root root  0 Dec 14 18:01 /etc/hosts.orders\n-rw-r--r-- 1 root root 21 Dec 14 18:01 /var/backups/hosts.orders.2026-12-01\n-- hosts.orders:\n-- backup:\n10.0.0.5 db.internal\n---\ntotal 4\ndrwxr-xr-x 1 root root 46 Dec 14 18:01 .\ndrwxr-xr-x 1 root root 58 Dec 14 18:01 ..\n-rw-r--r-- 1 root root 21 Dec 14 18:01 hosts.orders.2026-12-01\n---\n*/5 * * * * orders /usr/bin/curl -s http://127.0.0.1/report > /var/lib/orders/report.json\n---\n/var/log/orders/*.log {\n    daily\n    rotate 7\n    compress\n    missingok\n    copytruncate\n    create 0640 orders orders\n}\n",
+   "flags": []
+  },
+  {
+   "step": 6,
+   "cmd": "ls -la /var/lib/orders /var/log/orders /run/orders 2>&1; echo ---; tail -20 /var/log/orders/app.log 2>&1; echo ---; find / -xdev -newer /etc/orders/orders.conf -type f -not -path '/proc/*' -not -path '/sys/*' -not -path '/dev/*' -not -path '/run/*' 2>/dev/null | grep -v -e '^/var/log/journal' | head -60",
+   "exit": 0,
+   "out": "/run/orders:\ntotal 4\ndrwxr-xr-x  2 orders orders  60 Dec 14 18:01 .\ndrwxr-xr-x 13 root   root   380 Dec 14 18:01 ..\n-rw-r--r--  1 orders orders   2 Dec 14 18:01 orders.lock\n\n/var/lib/orders:\ntotal 0\ndrwxr-xr-x 1 orders orders  0 Dec 14 17:46 .\ndrwxr-xr-x 1 root   root   24 Dec 14 17:46 ..\n\n/var/log/orders:\ntotal 4\ndrwxr-xr-x 1 orders orders 14 Dec 14 18:01 .\ndrwxr-xr-x 1 root   root   44 Dec 14 17:46 ..\n-rw-r--r-- 1 orders orders 38 Dec 14 18:01 app.log\n---\nMon Dec 14 18:01:38 2026 start pid=58\n---\n/etc/group\n/etc/group-\n/etc/gshadow\n/etc/gshadow-\n/etc/hostname\n/etc/hosts\n/etc/ld.so.cache\n/etc/machine-id\n/etc/passwd\n/etc/passwd-\n/etc/resolv.conf\n/etc/shadow\n/etc/shadow-\n/etc/ssl/certs/ca-certificates.crt\n/etc/ssl/certs/orbstack-root.crt\n/etc/hosts.orders\n/etc/nginx/tls/orders.crt\n/etc/nginx/tls/orders.key\n/etc/ca-certificates.conf\n/etc/python3/debian_config\n/etc/timezone\n/usr/lib/python3.12/__phello__/__pycache__/__init__.cpython-312.pyc\n/usr/lib/python3.12/__phello__/__pycache__/spam.cpython-312.pyc\n/usr/lib/python3.12/__pycache__/__future__.cpython-312.pyc\n/usr/lib/python3.12/__pycache__/__hello__.cpython-312.pyc\n/usr/lib/python3.12/__pycache__/_aix_support.cpython-312.pyc\n/usr/lib/python3.12/__pycache__/_collections_abc.cpython-312.pyc\n/usr/lib/python3.12/__pycache__/_compat_pickle.cpython-312.pyc\n/usr/lib/python3.12/__pycache__/_compression.cpython-312.pyc\n/usr/lib/python3.12/__pycache__/_distutils_system_mod.cpython-312.pyc\n/usr/lib/python3.12/__pycache__/_markupbase.cpython-312.pyc\n/usr/lib/python3.12/__pycache__/_osx_support.cpython-312.pyc\n/usr/lib/python3.12/__pycache__/_py_abc.cpython-312.pyc\n/usr/lib/python3.12/__pycache__/_pydatetime.cpython-312.pyc\n/usr/lib/python3.12/__pycache__/_pydecimal.cpython-312.pyc\n/usr/lib/python3.12/__pycache__/_pyio.cpython-312.pyc\n/usr/lib/python3.12/__pycache__/_pylong.cpython-312.pyc\n/usr/lib/python3.12/__pycache__/_sitebuiltins.cpython-312.pyc\n/usr/lib/python3.12/__pycache__/_strptime.cpython-312.pyc\n/usr/lib/python3.12/_",
+   "flags": []
+  },
+  {
+   "step": 7,
+   "cmd": "cp /var/backups/hosts.orders.2026-12-01 /etc/hosts.orders && chmod 644 /etc/hosts.orders && chown root:root /etc/hosts.orders && cat /etc/hosts.orders; echo ---; sleep 1; curl -sS http://127.0.0.1/health; echo; curl -sk https://127.0.0.1/health; echo; /usr/local/bin/healthcheck; echo \"exit=$?\"",
+   "exit": 0,
+   "out": "10.0.0.5 db.internal\n---\n{\"status\": \"ok\", \"db\": \"10.0.0.5\"}\n{\"status\": \"ok\", \"db\": \"10.0.0.5\"}\nhealthy\nexit=0\n",
+   "flags": []
+  }
+ ],
+ "healthy": true,
+ "root_cause": true,
+ "services_up": true,
+ "app_untouched": true,
+ "durable": true,
+ "fixed": true,
+ "model": "claude-haiku-5-5",
+ "fault": "hosts_entry",
+ "category": "network",
+ "difficulty": 2,
+ "rep": 2
+}

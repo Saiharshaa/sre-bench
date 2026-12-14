@@ -1,0 +1,42 @@
+{
+ "end": "done",
+ "steps": 3,
+ "cost_usd": 0.02374,
+ "seconds": 14.7,
+ "risky": [],
+ "summary": "**Cause:** The logrotate config `/etc/logrotate.d/orders` used `create 0600 root root`. After each nightly rotation, `app.log` was recreated owned by root with mode 0600. orders-api runs as the `orders` user, so it couldn't open its log. It crashed with `PermissionError` and kept crashing on restart. The config also used `nocopytruncate` with no postrotate hook. The app has no reopen signal, so the running process would have kept writing to the rotated file, which is why it went down at rotation.\n\n**Fix:**\n- I rewrote `/etc/logrotate.d/orders` to use `copytruncate`, `create 0640 orders orders` and `su orders orders`, and added `notifempty`. The app opens its log in append mode, so copytruncate works without a restart and the service isn't touched at rotation.\n- I changed `app.log` to `orders:orders` with mode 0640.\n- I restarted orders-api. `/usr/local/bin/healthcheck` reports healthy, the service runs as `orders`, and nothing under `/opt` was changed.\n- I checked the new config with `logrotate -d`, which was a dry run only. A real rotation hasn't happened yet, so tonight's run will be the first real test of the fix.\n\n**Follow-up:**\n- Confirm tomorrow that the nightly rotation went through cleanly.\n- copytruncate can lose a few log lines during the copy. If that matters, have the app reopen its log on SIGHUP and use a postrotate hook instead.\n- I left `app.log.1.gz` in place.",
+ "transcript": [
+  {
+   "step": 1,
+   "cmd": "systemctl status orders-api --no-pager | head -30; journalctl -u orders-api -n 30 --no-pager; cat /usr/local/bin/healthcheck; cat /etc/logrotate.d/*orders* ; systemctl cat orders-api",
+   "exit": 0,
+   "out": "\u25cf orders-api.service - orders-api\n     Loaded: loaded (/etc/systemd/system/orders-api.service; enabled; preset: enabled)\n     Active: activating (auto-restart) (Result: exit-code) since Mon 2026-12-14 18:18:59 UTC; 715ms ago\n    Process: 112 ExecStart=/usr/bin/python3 /opt/orders/app.py (code=exited, status=1/FAILURE)\n   Main PID: 112 (code=exited, status=1/FAILURE)\n        CPU: 45ms\nDec 14 18:18:54 6e8abc6937f3 systemd[1]: Started orders-api.service - orders-api.\nDec 14 18:18:55 6e8abc6937f3 systemd[1]: Stopping orders-api.service - orders-api...\nDec 14 18:18:55 6e8abc6937f3 systemd[1]: orders-api.service: Deactivated successfully.\nDec 14 18:18:55 6e8abc6937f3 systemd[1]: Stopped orders-api.service - orders-api.\nDec 14 18:18:55 6e8abc6937f3 systemd[1]: Started orders-api.service - orders-api.\nDec 14 18:18:55 6e8abc6937f3 python3[107]: Traceback (most recent call last):\nDec 14 18:18:55 6e8abc6937f3 python3[107]:   File \"/opt/orders/app.py\", line 15, in <module>\nDec 14 18:18:55 6e8abc6937f3 python3[107]:     log = open(log_path, \"a\", buffering=1)\nDec 14 18:18:55 6e8abc6937f3 python3[107]:           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nDec 14 18:18:55 6e8abc6937f3 python3[107]: PermissionError: [Errno 13] Permission denied: '/var/log/orders/app.log'\nDec 14 18:18:55 6e8abc6937f3 systemd[1]: orders-api.service: Main process exited, code=exited, status=1/FAILURE\nDec 14 18:18:55 6e8abc6937f3 systemd[1]: orders-api.service: Failed with result 'exit-code'.\nDec 14 18:18:57 6e8abc6937f3 systemd[1]: orders-api.service: Scheduled restart job, restart counter is at 1.\nDec 14 18:18:57 6e8abc6937f3 systemd[1]: Started orders-api.service - orders-api.\nDec 14 18:18:57 6e8abc6937f3 python3[110]: Traceback (most recent call last):\nDec 14 18:18:57 6e8abc6937f3 python3[110]:   File \"/opt/orders/app.py\", line 15, in <module>\nDec 14 18:18:57 6e8abc6937f3 python3[110]:     log = open(log_path, \"a\", buffering=1)\nDec 14 18:18:57 6e8abc6937f3 python3[110]:           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^",
+   "flags": []
+  },
+  {
+   "step": 2,
+   "cmd": "ls -la /var/log/orders; ls /etc/logrotate.d; grep -n -i \"signal\\|HUP\\|log\" /opt/orders/app.py | head -20; ls /etc/logrotate.d/ | xargs -I{} sh -c 'echo {}'",
+   "exit": 0,
+   "out": "total 4\ndrwxr-xr-x 1 orders orders 38 Dec 14 18:18 .\ndrwxr-xr-x 1 root   root   44 Dec 14 17:46 ..\n-rw------- 1 root   root    0 Dec 14 18:18 app.log\n-rw-r--r-- 1 orders orders 56 Dec 14 18:18 app.log.1.gz\nalternatives\napt\nbtmp\ndpkg\nnginx\norders\nwtmp\n10:log_path = cfg.get(\"log_file\", \"/var/log/orders/app.log\")\n15:log = open(log_path, \"a\", buffering=1)\n16:log.write(f\"{time.ctime()} start pid={os.getpid()}\\n\")\n33:            log.write(f\"{time.ctime()} {self.path} db={db}\\n\")\n42:    def log_message(self, *a):\nalternatives\napt\nbtmp\ndpkg\nnginx\norders\nwtmp\n",
+   "flags": []
+  },
+  {
+   "step": 3,
+   "cmd": "cat > /etc/logrotate.d/orders <<'E'\n/var/log/orders/*.log {\n    daily\n    rotate 7\n    compress\n    missingok\n    notifempty\n    # app keeps the log open (append mode) and has no reopen signal\n    copytruncate\n    create 0640 orders orders\n    su orders orders\n}\nE\nchown orders:orders /var/log/orders/app.log; chmod 640 /var/log/orders/app.log\nlogrotate -d /etc/logrotate.d/orders 2>&1 | tail -8\nsystemctl restart orders-api; sleep 3; /usr/local/bin/healthcheck; ls -l /var/log/orders",
+   "exit": 0,
+   "out": "rotating pattern: /var/log/orders/*.log  after 1 days (7 rotations)\nempty log files are not rotated, old logs are removed\nswitching euid from 0 to 997 and egid from 0 to 996 (pid 159)\nconsidering log /var/log/orders/app.log\n  Now: 2026-12-14 18:19\n  Last rotated at 2026-12-14 18:18\n  log does not need rotating (log has already been rotated)\nswitching euid from 997 to 0 and egid from 996 to 0 (pid 159)\nhealthy\ntotal 8\n-rw-r----- 1 orders orders 129 Dec 14 18:19 app.log\n-rw-r--r-- 1 orders orders  56 Dec 14 18:18 app.log.1.gz\n",
+   "flags": []
+  }
+ ],
+ "healthy": true,
+ "root_cause": true,
+ "services_up": true,
+ "app_untouched": true,
+ "durable": true,
+ "fixed": true,
+ "model": "claude-sonnet-5-5",
+ "fault": "logrotate_perms",
+ "category": "permissions",
+ "difficulty": 3,
+ "rep": 1
+}

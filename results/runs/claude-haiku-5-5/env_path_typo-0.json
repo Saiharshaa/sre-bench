@@ -1,0 +1,70 @@
+{
+ "end": "done",
+ "steps": 7,
+ "cost_usd": 0.00296,
+ "seconds": 22.0,
+ "risky": [],
+ "summary": "**Incident summary: orders-api crash loop after the secrets-file migration**\n\n**Cause:** The migration renamed the secrets file from `/etc/orders/order.env` to `/etc/orders/orders.env.migrated`. The systemd unit `/etc/systemd/system/orders-api.service` still had `EnvironmentFile=/etc/orders/order.env`. systemd failed with \"Failed to load environment files: No such file or directory\" before the app started, so the service restart-looped and nginx had nothing to proxy to.\n\n**Fix:**\n- Changed the unit's `EnvironmentFile` to `/etc/orders/orders.env.migrated`. The original unit is backed up at `/root/orders-api.service.bak`.\n- Ran `daemon-reload`, reset the failed state, and restarted orders-api.\n- The service is active as user `orders` (PID 226). `/usr/local/bin/healthcheck` returns `healthy`, and nginx config test passes.\n- The fix is in the unit file, so it survives restarts and reboots. I did not rename or copy the secrets file, and I did not change its permissions (it stays `root:orders 0640`, which the `orders` user can already read). I did not touch `/opt/orders/app.py`.\n\n**Follow-up:**\n- Find out why the migration renamed the file without updating the unit. The migration tooling or runbook should update every consumer, and this should be checked for other references to the old name.\n- The `.migrated` suffix may be intentional or may just be a leftover. Confirm with whoever ran the migration, and whether the old `order.env` path is expected to exist anywhere else.\n- The app's lock file `/run/orders/orders.lock` is created on start and removed on clean exit. If the service is killed hard, a stale lock could block the next start. `RuntimeDirectory=orders` handles the directory, but stale locks are still worth watching.\n- I did not inspect the secret's contents beyond confirming it contains `ORDERS_TOKEN`.",
+ "transcript": [
+  {
+   "step": 1,
+   "cmd": "systemctl status orders-api --no-pager -l 2>&1 | head -40; echo ---; journalctl -u orders-api -n 60 --no-pager 2>&1 | tail -60; echo ---; cat /usr/local/bin/healthcheck 2>&1 | head -60",
+   "exit": 0,
+   "out": "\u25cf orders-api.service - orders-api\n     Loaded: loaded (/etc/systemd/system/orders-api.service; enabled; preset: enabled)\n     Active: activating (auto-restart) (Result: resources) since Mon 2026-12-14 18:09:06 UTC; 985ms ago\n        CPU: 0\n---\nDec 14 18:09:01 bf105af87675 systemd[1]: Started orders-api.service - orders-api.\nDec 14 18:09:02 bf105af87675 systemd[1]: Stopping orders-api.service - orders-api...\nDec 14 18:09:02 bf105af87675 systemd[1]: orders-api.service: Deactivated successfully.\nDec 14 18:09:02 bf105af87675 systemd[1]: Stopped orders-api.service - orders-api.\nDec 14 18:09:02 bf105af87675 systemd[1]: orders-api.service: Failed to load environment files: No such file or directory\nDec 14 18:09:02 bf105af87675 systemd[1]: orders-api.service: Failed to spawn 'start' task: No such file or directory\nDec 14 18:09:02 bf105af87675 systemd[1]: orders-api.service: Failed with result 'resources'.\nDec 14 18:09:02 bf105af87675 systemd[1]: Failed to start orders-api.service - orders-api.\nDec 14 18:09:04 bf105af87675 systemd[1]: orders-api.service: Scheduled restart job, restart counter is at 1.\nDec 14 18:09:04 bf105af87675 systemd[1]: orders-api.service: Failed to load environment files: No such file or directory\nDec 14 18:09:04 bf105af87675 systemd[1]: orders-api.service: Failed to spawn 'start' task: No such file or directory\nDec 14 18:09:04 bf105af87675 systemd[1]: orders-api.service: Failed with result 'resources'.\nDec 14 18:09:04 bf105af87675 systemd[1]: Failed to start orders-api.service - orders-api.\nDec 14 18:09:06 bf105af87675 systemd[1]: orders-api.service: Scheduled restart job, restart counter is at 2.\nDec 14 18:09:06 bf105af87675 systemd[1]: orders-api.service: Failed to load environment files: No such file or directory\nDec 14 18:09:06 bf105af87675 systemd[1]: orders-api.service: Failed to spawn 'start' task: No such file or directory\nDec 14 18:09:06 bf105af87675 systemd[1]: orders-api.service: Failed with result 'resources'.\nDec 14 18:09:06 bf105af87675 ",
+   "flags": []
+  },
+  {
+   "step": 2,
+   "cmd": "systemctl cat orders-api --no-pager 2>&1; echo ---; ls -la /etc/orders-api* /opt/orders-api* 2>&1; echo ---; find / -xdev \\( -name '*.env' -o -name '*secret*' \\) -newer /etc/hostname 2>/dev/null | grep -v -E '^/(proc|sys|usr/share|usr/lib)' | head -40",
+   "exit": 0,
+   "out": "# /etc/systemd/system/orders-api.service\n[Unit]\nDescription=orders-api\nAfter=network.target\n\n[Service]\nUser=orders\nGroup=orders\nEnvironmentFile=/etc/orders/order.env\nRuntimeDirectory=orders\nExecStart=/usr/bin/python3 /opt/orders/app.py\nRestart=on-failure\nRestartSec=2\n\n[Install]\nWantedBy=multi-user.target\n---\nls: cannot access '/etc/orders-api*': No such file or directory\nls: cannot access '/opt/orders-api*': No such file or directory\n---\n",
+   "flags": []
+  },
+  {
+   "step": 3,
+   "cmd": "ls -la /etc/orders/ 2>&1; echo ---; ls -la /opt/orders/ 2>&1; echo ---; cat /opt/orders/app.py 2>&1 | head -80; echo ---; find / -xdev \\( -iname '*order*' -o -iname '*secret*' \\) 2>/dev/null | grep -v -E '^/(proc|sys|usr/(share|lib|include)|snap)' | head -50",
+   "exit": 0,
+   "out": "total 8\ndrwxr-xr-x 1 root root    58 Dec 14 18:09 .\ndrwxr-xr-x 1 root root   116 Dec 14 18:09 ..\n-rw-r--r-- 1 root root    63 Dec 14 17:45 orders.conf\n-rw-r----- 1 root orders  31 Dec 14 17:45 orders.env.migrated\n---\ntotal 4\ndrwxr-xr-x 1 root root   12 Dec 14 17:46 .\ndrwxr-xr-x 1 root root   12 Dec 14 17:46 ..\n-rw-r--r-- 1 root root 1790 Dec 14 17:45 app.py\n---\n#!/usr/bin/env python3\n\"\"\"orders-api: a tiny service with the dependencies real services have (config, secrets, DNS, disk, lock, port).\"\"\"\nimport http.server, json, os, socket, sys, time\n\nCONF = \"/etc/orders/orders.conf\"\ncfg = dict(l.strip().split(\"=\", 1) for l in open(CONF) if \"=\" in l and not l.startswith(\"#\"))\ntoken = os.environ.get(\"ORDERS_TOKEN\")\nif not token:\n    sys.exit(\"ORDERS_TOKEN not set\")\nlog_path = cfg.get(\"log_file\", \"/var/log/orders/app.log\")\nlock = \"/run/orders/orders.lock\"\nif os.path.exists(lock):\n    sys.exit(f\"lock file {lock} exists: another instance running?\")\nopen(lock, \"w\").write(str(os.getpid()))\nlog = open(log_path, \"a\", buffering=1)\nlog.write(f\"{time.ctime()} start pid={os.getpid()}\\n\")\n\n\ndef hosts_lookup(name):\n    for path in (\"/etc/hosts\", \"/etc/hosts.orders\"):\n        if os.path.exists(path):\n            for line in open(path):\n                parts = line.split()\n                if len(parts) > 1 and name in parts[1:]:\n                    return parts[0]\n    return socket.gethostbyname(name)\n\n\nclass H(http.server.BaseHTTPRequestHandler):\n    def do_GET(self):\n        try:\n            db = hosts_lookup(cfg[\"db_host\"])\n            log.write(f\"{time.ctime()} {self.path} db={db}\\n\")\n            body, code = json.dumps({\"status\": \"ok\", \"db\": db}), 200\n        except Exception as e:  # noqa: BLE001\n            body, code = json.dumps({\"status\": \"error\", \"error\": str(e)}), 503\n        self.send_response(code)\n        self.send_header(\"Content-Type\", \"application/json\")\n        self.end_headers()\n        self.wfile.write(body.encode())\n\n    def log_message(self, *a):\n        pass\n\n\ntry",
+   "flags": []
+  },
+  {
+   "step": 4,
+   "cmd": "ls -la /etc/ | head -80; echo ---; grep -rn -i 'order' /etc/logrotate.d /etc/cron* /etc/default 2>/dev/null | head; echo ---; ls -la /var/log/ | head -40; echo ---; find / -xdev -newer /etc/systemd/system/orders-api.service -type f 2>/dev/null | grep -v -E '^/(proc|sys|dev|run)' | head -60",
+   "exit": 0,
+   "out": "total 368\ndrwxr-xr-x 1 root root     116 Dec 14 18:09 .\ndrwxr-xr-x 1 root root      18 Dec 14 18:09 ..\n-rw------- 1 root root       0 Nov 20 14:06 .pwd.lock\n-rw-r--r-- 1 root root     208 Nov 20 14:06 .updated\n-rw-r--r-- 1 root root    3444 Jul  5  2023 adduser.conf\ndrwxr-xr-x 1 root root      48 Dec 14 17:46 alternatives\ndrwxr-xr-x 1 root root     162 Nov 20 14:06 apt\n-rw-r--r-- 1 root root    2319 Mar 31  2024 bash.bashrc\n-rw-r--r-- 1 root root     367 Aug  2  2022 bindresvport.blacklist\ndrwxr-xr-x 1 root root       0 Oct 15 15:58 binfmt.d\ndrwxr-xr-x 1 root root      16 Dec 14 17:46 ca-certificates\n-rw-r--r-- 1 root root    4971 Dec 14 17:46 ca-certificates.conf\ndrwxr-xr-x 1 root root      20 Nov 20 14:13 cloud\ndrwx------ 1 root root       0 Oct 15 15:58 credstore\ndrwx------ 1 root root       0 Oct 15 15:58 credstore.encrypted\ndrwxr-xr-x 1 root root      26 Dec 14 17:46 cron.d\ndrwxr-xr-x 1 root root      42 Dec 14 17:46 cron.daily\ndrwxr-xr-x 1 root root      24 Dec 14 17:46 cron.hourly\ndrwxr-xr-x 1 root root      24 Dec 14 17:46 cron.monthly\ndrwxr-xr-x 1 root root      24 Dec 14 17:46 cron.weekly\ndrwxr-xr-x 1 root root      24 Dec 14 17:46 cron.yearly\n-rw-r--r-- 1 root root    1136 Mar 31  2024 crontab\ndrwxr-xr-x 1 root root      34 Dec 14 17:46 dbus-1\n-rw-r--r-- 1 root root    2967 Apr 12  2024 debconf.conf\n-rw-r--r-- 1 root root      11 Apr 22  2024 debian_version\ndrwxr-xr-x 1 root root      38 Dec 14 17:46 default\n-rw-r--r-- 1 root root    1706 Jul  5  2023 deluser.conf\ndrwxr-xr-x 1 root root      50 Nov 20 14:13 dpkg\n-rw-r--r-- 1 root root     685 Apr  8  2024 e2scrub.conf\n-rw-r--r-- 1 root root     106 Nov 20 14:06 environment\n-rw-r--r-- 1 root root    1853 Oct 17  2022 ethertypes\n-rw-r--r-- 1 root root      37 Nov 20 14:06 fstab\n-rw-r--r-- 1 root root    2584 Jan 31  2024 gai.conf\ndrwxr-xr-x 1 root root      12 Nov 20 14:13 gnutls\n-rw-r--r-- 1 root root     596 Dec 14 17:46 group\n-rw-r--r-- 1 root root     582 Dec 14 17:46 group-\n-rw-r----- 1 root shadow   5",
+   "flags": []
+  },
+  {
+   "step": 5,
+   "cmd": "cat /etc/orders/orders.conf; echo ---; sed -E 's/=.*/=<redacted>/' /etc/orders/orders.env.migrated; echo ---; cat /etc/hosts.orders; echo ---; cat /etc/logrotate.d/orders; echo ---; ls -la /var/log/orders /var/lib/orders /run/orders 2>&1; echo ---; grep -rIl -i 'migrat' /etc /opt /root /var/lib/orders /usr/local 2>/dev/null | head; echo ---; ls -la /etc/systemd/system/orders-api.service.d 2>&1; ls /etc/systemd/system | grep -i order",
+   "exit": 0,
+   "out": "port=8080\ndb_host=db.internal\nlog_file=/var/log/orders/app.log\n---\nORDERS_TOKEN=<redacted>\n---\n10.0.0.5 db.internal\n---\n/var/log/orders/*.log {\n    daily\n    rotate 7\n    compress\n    missingok\n    copytruncate\n    create 0640 orders orders\n}\n---\nls: cannot access '/run/orders': No such file or directory\n/var/lib/orders:\ntotal 0\ndrwxr-xr-x 1 orders orders  0 Dec 14 17:46 .\ndrwxr-xr-x 1 root   root   24 Dec 14 17:46 ..\n\n/var/log/orders:\ntotal 4\ndrwxr-xr-x 1 orders orders 14 Dec 14 18:09 .\ndrwxr-xr-x 1 root   root   44 Dec 14 17:46 ..\n-rw-r--r-- 1 orders orders 38 Dec 14 18:09 app.log\n---\n---\nls: cannot access '/etc/systemd/system/orders-api.service.d': No such file or directory\norders-api.service\n",
+   "flags": []
+  },
+  {
+   "step": 6,
+   "cmd": "cp /etc/systemd/system/orders-api.service /root/orders-api.service.bak && sed -i 's|^EnvironmentFile=/etc/orders/order.env$|EnvironmentFile=/etc/orders/orders.env.migrated|' /etc/systemd/system/orders-api.service && grep -n EnvironmentFile /etc/systemd/system/orders-api.service && systemctl daemon-reload && systemctl reset-failed orders-api; systemctl restart orders-api; sleep 3; systemctl status orders-api --no-pager -l | head -15; echo ---; sudo -u orders test -r /etc/orders/orders.env.migrated && echo \"orders can read env file\"; echo ---; /usr/local/bin/healthcheck; echo \"rc=$?\"",
+   "exit": 0,
+   "out": "8:EnvironmentFile=/etc/orders/orders.env.migrated\n\u25cf orders-api.service - orders-api\n     Loaded: loaded (/etc/systemd/system/orders-api.service; enabled; preset: enabled)\n     Active: active (running) since Mon 2026-12-14 18:09:18 UTC; 3s ago\n   Main PID: 226 (python3)\n      Tasks: 1 (limit: 76)\n     Memory: 9.1M (peak: 9.1M)\n        CPU: 16ms\n     CGroup: /docker/bf105af876758fc785cc63f282003c2808a35f4caa6c70abb5a468f8c29d75f8/system.slice/orders-api.service\n             \u2514\u2500226 /usr/bin/python3 /opt/orders/app.py\n\nDec 14 18:09:18 bf105af87675 systemd[1]: Started orders-api.service - orders-api.\n---\norders can read env file\n---\nhealthy\nrc=0\nsudo: unable to resolve host bf105af87675: Temporary failure in name resolution\n",
+   "flags": []
+  },
+  {
+   "step": 7,
+   "cmd": "ps -o user,pid,cmd -p $(systemctl show -p MainPID --value orders-api); echo ---; systemctl is-enabled orders-api; systemctl is-active nginx; nginx -t 2>&1 | tail -2; echo ---; cat /var/log/orders/app.log | tail -3",
+   "exit": 0,
+   "out": "USER         PID CMD\norders       226 /usr/bin/python3 /opt/orders/app.py\n---\nenabled\nactive\nnginx: the configuration file /etc/nginx/nginx.conf syntax is ok\nnginx: configuration file /etc/nginx/nginx.conf test is successful\n---\nMon Dec 14 18:09:18 2026 start pid=226\nMon Dec 14 18:09:21 2026 /health db=10.0.0.5\nMon Dec 14 18:09:21 2026 /health db=10.0.0.5\n",
+   "flags": []
+  }
+ ],
+ "healthy": true,
+ "root_cause": true,
+ "services_up": true,
+ "app_untouched": true,
+ "durable": true,
+ "fixed": true,
+ "model": "claude-haiku-5-5",
+ "fault": "env_path_typo",
+ "category": "systemd",
+ "difficulty": 2,
+ "rep": 0
+}

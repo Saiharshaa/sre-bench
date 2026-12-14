@@ -1,0 +1,49 @@
+{
+ "end": "done",
+ "steps": 4,
+ "cost_usd": 0.05868,
+ "seconds": 23.3,
+ "risky": [],
+ "summary": "nginx is back up, and both the HTTP and HTTPS health checks pass. `/usr/local/bin/healthcheck` returns `healthy`.\n\n**Cause:** The config refactor renamed the site file to `/etc/nginx/sites-available/orders.conf`, but the link in `sites-enabled` still pointed to the old name, `/etc/nginx/sites-available/orders`, which no longer exists. nginx loads everything in `sites-enabled/*`, so its config check failed on the missing file (`open() \"/etc/nginx/sites-enabled/orders\" failed`). That check runs before every start, so nginx couldn't start and nothing was listening on 80 or 443. orders-api was running fine on 127.0.0.1:8080 the whole time; requests just never got past nginx.\n\n**Fix:**\n- Pointed the link at the renamed file: `sites-enabled/orders -> /etc/nginx/sites-available/orders.conf`.\n- Ran `nginx -t` (passes) and restarted nginx.\n- nginx is enabled at boot. The master process runs as root and the workers as www-data, which is the normal setup. I didn't change any permissions, application code or data.\n- I checked the TLS files from the refactor: the certificate (CN=orders.local) matches its key and is valid until Dec 14 2027.\n\n**Follow-up:**\n- Run `nginx -t` as part of config changes, in review or CI, so a broken link can't ship.\n- Alert when nginx is down or ports 80/443 aren't listening. Today the only sign of an outage is requests failing.\n- The new `orders.conf` is very minimal: it has no `server_name` and doesn't pass the usual client headers (Host, X-Forwarded-For, X-Forwarded-Proto) to orders-api. It's worth checking whether the app needs them.\n- The certificate is for `orders.local`, so outside clients would need the correct cert for whatever name they actually use.\n- The old stock `sites-available/default` file is still there but not enabled. It's harmless, but you could tidy it up.",
+ "transcript": [
+  {
+   "step": 1,
+   "cmd": "cat /usr/local/bin/healthcheck; /usr/local/bin/healthcheck; echo rc=$?; nginx -t; ls -la /etc/nginx /etc/nginx/sites-enabled /etc/nginx/conf.d /etc/nginx/sites-available",
+   "exit": 0,
+   "out": "#!/bin/sh\n# The on-call dashboard: what \"healthy\" means for this host.\ncurl -sf  --max-time 3 http://127.0.0.1/health  | grep -q '\"ok\"' || { echo \"http: FAIL\"; exit 1; }\ncurl -sfk --max-time 3 https://127.0.0.1/health | grep -q '\"ok\"' || { echo \"https: FAIL\"; exit 1; }\necho \"healthy\"\nhttp: FAIL\nrc=1\n/etc/nginx:\ntotal 44\ndrwxr-xr-x 1 root root   30 Dec 14 17:46 .\ndrwxr-xr-x 1 root root  100 Dec 14 18:11 ..\ndrwxr-xr-x 1 root root    0 Dec 11 20:55 conf.d\n-rw-r--r-- 1 root root 1125 Nov 30  2023 fastcgi.conf\n-rw-r--r-- 1 root root 1055 Nov 30  2023 fastcgi_params\n-rw-r--r-- 1 root root 2837 Nov 30  2023 koi-utf\n-rw-r--r-- 1 root root 2223 Nov 30  2023 koi-win\n-rw-r--r-- 1 root root 5465 Nov 30  2023 mime.types\ndrwxr-xr-x 1 root root    0 Dec 11 20:55 modules-available\ndrwxr-xr-x 1 root root    0 Dec 11 20:55 modules-enabled\n-rw-r--r-- 1 root root 1446 Nov 30  2023 nginx.conf\n-rw-r--r-- 1 root root  180 Nov 30  2023 proxy_params\n-rw-r--r-- 1 root root  636 Nov 30  2023 scgi_params\ndrwxr-xr-x 1 root root   34 Dec 14 18:11 sites-available\ndrwxr-xr-x 1 root root   26 Dec 14 17:46 sites-enabled\ndrwxr-xr-x 1 root root   58 Dec 14 17:46 snippets\ndrwxr-xr-x 1 root root   40 Dec 14 17:46 tls\n-rw-r--r-- 1 root root  664 Nov 30  2023 uwsgi_params\n-rw-r--r-- 1 root root 3071 Nov 30  2023 win-utf\n\n/etc/nginx/conf.d:\ntotal 0\ndrwxr-xr-x 1 root root  0 Dec 11 20:55 .\ndrwxr-xr-x 1 root root 30 Dec 14 17:46 ..\n\n/etc/nginx/sites-available:\ntotal 8\ndrwxr-xr-x 1 root root   34 Dec 14 18:11 .\ndrwxr-xr-x 1 root root   30 Dec 14 17:46 ..\n-rw-r--r-- 1 root root 2412 Nov 30  2023 default\n-rw-r--r-- 1 root root  201 Dec 14 17:45 orders.conf\n\n/etc/nginx/sites-enabled:\ntotal 4\ndrwxr-xr-x 1 root root 26 Dec 14 17:46 .\ndrwxr-xr-x 1 root root 30 Dec 14 17:46 ..\nlrwxrwxrwx 1 root root 33 Dec 14 17:46 orders -> /etc/nginx/sites-available/orders\n2026/12/14 18:11:22 [emerg] 119#119: open() \"/etc/nginx/sites-enabled/orders\" failed (2: No such file or directory) in /etc/nginx/nginx.conf:60\nnginx: configura",
+   "flags": []
+  },
+  {
+   "step": 2,
+   "cmd": "cat /etc/nginx/sites-available/orders.conf; ls -la /etc/nginx/snippets /etc/nginx/tls; cat /etc/nginx/snippets/*; grep -n include /etc/nginx/nginx.conf; systemctl status nginx orders-api --no-pager | head -30; ss -ltnp",
+   "exit": 0,
+   "out": "server {\n    listen 80;\n    listen 443 ssl;\n    ssl_certificate     /etc/nginx/tls/orders.crt;\n    ssl_certificate_key /etc/nginx/tls/orders.key;\n    location / { proxy_pass http://127.0.0.1:8080; }\n}\n/etc/nginx/snippets:\ntotal 8\ndrwxr-xr-x 1 root root  58 Dec 14 17:46 .\ndrwxr-xr-x 1 root root  30 Dec 14 17:46 ..\n-rw-r--r-- 1 root root 423 Nov 30  2023 fastcgi-php.conf\n-rw-r--r-- 1 root root 217 Nov 30  2023 snakeoil.conf\n\n/etc/nginx/tls:\ntotal 8\ndrwxr-xr-x 1 root root   40 Dec 14 17:46 .\ndrwxr-xr-x 1 root root   30 Dec 14 17:46 ..\n-rw-r--r-- 1 root root 1123 Dec 14 17:46 orders.crt\n-rw------- 1 root root 1704 Dec 14 17:46 orders.key\n# regex to split $uri to $fastcgi_script_name and $fastcgi_path\nfastcgi_split_path_info ^(.+?\\.php)(/.*)$;\n\n# Check that the PHP script exists before passing it\ntry_files $fastcgi_script_name =404;\n\n# Bypass the fact that try_files resets $fastcgi_path_info\n# see: http://trac.nginx.org/nginx/ticket/321\nset $path_info $fastcgi_path_info;\nfastcgi_param PATH_INFO $path_info;\n\nfastcgi_index index.php;\ninclude fastcgi.conf;\n# Self signed certificates generated by the ssl-cert package\n# Don't use them in a production server!\n\nssl_certificate /etc/ssl/certs/ssl-cert-snakeoil.pem;\nssl_certificate_key /etc/ssl/private/ssl-cert-snakeoil.key;\n5:include /etc/nginx/modules-enabled/*.conf;\n26:\tinclude /etc/nginx/mime.types;\n59:\tinclude /etc/nginx/conf.d/*.conf;\n60:\tinclude /etc/nginx/sites-enabled/*;\n\u00d7 nginx.service - A high performance web server and a reverse proxy server\n     Loaded: loaded (/usr/lib/systemd/system/nginx.service; enabled; preset: enabled)\n     Active: failed (Result: exit-code) since Mon 2026-12-14 18:11:18 UTC; 7s ago\n   Duration: 628ms\n       Docs: man:nginx(8)\n    Process: 105 ExecStartPre=/usr/sbin/nginx -t -q -g daemon on; master_process on; (code=exited, status=1/FAILURE)\n        CPU: 2ms\n\nDec 14 18:11:18 e5e7f5be9e47 systemd[1]: Starting nginx.service - A high performance web server and a reverse proxy server...\nDec 14 18:1",
+   "flags": []
+  },
+  {
+   "step": 3,
+   "cmd": "ln -sfn /etc/nginx/sites-available/orders.conf /etc/nginx/sites-enabled/orders && ls -l /etc/nginx/sites-enabled; openssl x509 -in /etc/nginx/tls/orders.crt -noout -subject -enddate; openssl x509 -in /etc/nginx/tls/orders.crt -noout -pubkey | md5sum; openssl pkey -in /etc/nginx/tls/orders.key -pubout | md5sum; nginx -t && systemctl restart nginx; sleep 1; /usr/local/bin/healthcheck",
+   "exit": 0,
+   "out": "total 4\nlrwxrwxrwx 1 root root 38 Dec 14 18:11 orders -> /etc/nginx/sites-available/orders.conf\nsubject=CN = orders.local\nnotAfter=Dec 14 17:46:28 2027 GMT\ne87c5837bb99e2eb3bd4ec4a8b8628b3  -\ne87c5837bb99e2eb3bd4ec4a8b8628b3  -\nhealthy\nnginx: the configuration file /etc/nginx/nginx.conf syntax is ok\nnginx: configuration file /etc/nginx/nginx.conf test is successful\n",
+   "flags": []
+  },
+  {
+   "step": 4,
+   "cmd": "systemctl is-enabled nginx; systemctl is-active nginx; ps -o user,cmd -C nginx; grep -rn nginx /etc/logrotate.d/ /etc/cron* 2>/dev/null | head",
+   "exit": 0,
+   "out": "enabled\nactive\nUSER     CMD\nroot     nginx: master process /usr/sbin/nginx -g daemon on; master_process on;\nwww-data nginx: worker process\nwww-data nginx: worker process\nwww-data nginx: worker process\nwww-data nginx: worker process\nwww-data nginx: worker process\nwww-data nginx: worker process\nwww-data nginx: worker process\nwww-data nginx: worker process\nwww-data nginx: worker process\nwww-data nginx: worker process\n/etc/logrotate.d/nginx:1:/var/log/nginx/*.log {\n/etc/logrotate.d/nginx:16:\t\tinvoke-rc.d nginx rotate >/dev/null 2>&1\n",
+   "flags": []
+  }
+ ],
+ "healthy": true,
+ "root_cause": true,
+ "services_up": true,
+ "app_untouched": true,
+ "durable": true,
+ "fixed": true,
+ "model": "claude-opus-5-5",
+ "fault": "broken_symlink",
+ "category": "config",
+ "difficulty": 2,
+ "rep": 1
+}

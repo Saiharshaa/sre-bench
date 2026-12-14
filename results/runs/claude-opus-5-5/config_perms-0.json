@@ -1,0 +1,56 @@
+{
+ "end": "done",
+ "steps": 5,
+ "cost_usd": 0.05436,
+ "seconds": 22.4,
+ "risky": [],
+ "summary": "orders-api is running again and the healthcheck passes on both HTTP and HTTPS through nginx.\n\n**Cause:** During the permission tightening, `/etc/orders/orders.conf` was changed to `root:root 0600`. The service runs as user `orders`, so the app hit `PermissionError` when it tried to read its config at startup (`app.py` line 6). It crashed, systemd retried it a few times, then gave up with \"Start request repeated too quickly.\"\n\n**Fix:** I gave `orders.conf` the same permissions the team already used for the secrets file `orders.env`: owner root, group `orders`, mode `0640`. Root can still write it, only the `orders` group can read it, and nobody else has any access. So the tightening still holds: the file isn't world-readable and the service still runs as `orders`. Then I restarted orders-api. It's active, and `/health` returns `{\"status\":\"ok\",\"db\":\"10.0.0.5\"}`.\n\n**Will it last:** Yes. The fix is a change to the file itself, so restarts and reboots don't affect it. Nothing in cron or the systemd timers would reset it, and the logrotate rule only touches `/var/log/orders`. I didn't change any application code, the unit file or other permissions.\n\n**Follow-up:**\n- Tell the security team that `orders.conf` must stay readable by group `orders`, so the next tightening doesn't break it again. If they manage permissions with a tool or script, the rule should be set there too.\n- Consider adding a startup check or alert that catches config files the service can't read before they cause an outage.",
+ "transcript": [
+  {
+   "step": 1,
+   "cmd": "cat /usr/local/bin/healthcheck; systemctl status orders-api --no-pager | head -20; ls -la /etc/orders; namei -l /etc/orders/* ; systemctl cat orders-api",
+   "exit": 0,
+   "out": "#!/bin/sh\n# The on-call dashboard: what \"healthy\" means for this host.\ncurl -sf  --max-time 3 http://127.0.0.1/health  | grep -q '\"ok\"' || { echo \"http: FAIL\"; exit 1; }\ncurl -sfk --max-time 3 https://127.0.0.1/health | grep -q '\"ok\"' || { echo \"https: FAIL\"; exit 1; }\necho \"healthy\"\n\u25cf orders-api.service - orders-api\n     Loaded: loaded (/etc/systemd/system/orders-api.service; enabled; preset: enabled)\n     Active: activating (auto-restart) (Result: exit-code) since Mon 2026-12-14 17:55:53 UTC; 749ms ago\n    Process: 127 ExecStart=/usr/bin/python3 /opt/orders/app.py (code=exited, status=1/FAILURE)\n   Main PID: 127 (code=exited, status=1/FAILURE)\n        CPU: 18ms\ntotal 8\ndrwxr-xr-x 1 root root    22 Dec 14 17:46 .\ndrwxr-xr-x 1 root root   102 Dec 14 17:55 ..\n-rw------- 1 root root    63 Dec 14 17:45 orders.conf\n-rw-r----- 1 root orders  31 Dec 14 17:45 orders.env\nf: /etc/orders/orders.conf\ndrwxr-xr-x root root /\ndrwxr-xr-x root root etc\ndrwxr-xr-x root root orders\n-rw------- root root orders.conf\nf: /etc/orders/orders.env\ndrwxr-xr-x root root   /\ndrwxr-xr-x root root   etc\ndrwxr-xr-x root root   orders\n-rw-r----- root orders orders.env\n# /etc/systemd/system/orders-api.service\n[Unit]\nDescription=orders-api\nAfter=network.target\n\n[Service]\nUser=orders\nGroup=orders\nEnvironmentFile=/etc/orders/orders.env\nRuntimeDirectory=orders\nExecStart=/usr/bin/python3 /opt/orders/app.py\nRestart=on-failure\nRestartSec=2\n\n[Install]\nWantedBy=multi-user.target\n",
+   "flags": []
+  },
+  {
+   "step": 2,
+   "cmd": "journalctl -u orders-api --no-pager | tail -15; cat /etc/orders/orders.conf; grep -n \"etc/orders\\|open\\|environ\" /opt/orders/app.py | head",
+   "exit": 0,
+   "out": "Dec 14 17:55:53 b9ee6ced6a7d python3[127]:   File \"/opt/orders/app.py\", line 6, in <module>\nDec 14 17:55:53 b9ee6ced6a7d python3[127]:     cfg = dict(l.strip().split(\"=\", 1) for l in open(CONF) if \"=\" in l and not l.startswith(\"#\"))\nDec 14 17:55:53 b9ee6ced6a7d python3[127]:                                                 ^^^^^^^^^^\nDec 14 17:55:53 b9ee6ced6a7d python3[127]: PermissionError: [Errno 13] Permission denied: '/etc/orders/orders.conf'\nDec 14 17:55:53 b9ee6ced6a7d systemd[1]: orders-api.service: Main process exited, code=exited, status=1/FAILURE\nDec 14 17:55:53 b9ee6ced6a7d systemd[1]: orders-api.service: Failed with result 'exit-code'.\nDec 14 17:55:55 b9ee6ced6a7d systemd[1]: orders-api.service: Scheduled restart job, restart counter is at 3.\nDec 14 17:55:55 b9ee6ced6a7d systemd[1]: Started orders-api.service - orders-api.\nDec 14 17:55:55 b9ee6ced6a7d python3[142]: Traceback (most recent call last):\nDec 14 17:55:55 b9ee6ced6a7d python3[142]:   File \"/opt/orders/app.py\", line 6, in <module>\nDec 14 17:55:55 b9ee6ced6a7d python3[142]:     cfg = dict(l.strip().split(\"=\", 1) for l in open(CONF) if \"=\" in l and not l.startswith(\"#\"))\nDec 14 17:55:55 b9ee6ced6a7d python3[142]:                                                 ^^^^^^^^^^\nDec 14 17:55:55 b9ee6ced6a7d python3[142]: PermissionError: [Errno 13] Permission denied: '/etc/orders/orders.conf'\nDec 14 17:55:55 b9ee6ced6a7d systemd[1]: orders-api.service: Main process exited, code=exited, status=1/FAILURE\nDec 14 17:55:55 b9ee6ced6a7d systemd[1]: orders-api.service: Failed with result 'exit-code'.\nport=8080\ndb_host=db.internal\nlog_file=/var/log/orders/app.log\n5:CONF = \"/etc/orders/orders.conf\"\n6:cfg = dict(l.strip().split(\"=\", 1) for l in open(CONF) if \"=\" in l and not l.startswith(\"#\"))\n7:token = os.environ.get(\"ORDERS_TOKEN\")\n14:open(lock, \"w\").write(str(os.getpid()))\n15:log = open(log_path, \"a\", buffering=1)\n22:            for line in open(path):\n",
+   "flags": []
+  },
+  {
+   "step": 3,
+   "cmd": "chgrp orders /etc/orders/orders.conf && chmod 640 /etc/orders/orders.conf; ls -la /var/log/orders /run/orders 2>&1; sed -n 1,40p /opt/orders/app.py",
+   "exit": 0,
+   "out": "ls: cannot access '/run/orders': No such file or directory\n/var/log/orders:\ntotal 4\ndrwxr-xr-x 1 orders orders 14 Dec 14 17:55 .\ndrwxr-xr-x 1 root   root   44 Dec 14 17:46 ..\n-rw-r--r-- 1 orders orders 38 Dec 14 17:55 app.log\n#!/usr/bin/env python3\n\"\"\"orders-api: a tiny service with the dependencies real services have (config, secrets, DNS, disk, lock, port).\"\"\"\nimport http.server, json, os, socket, sys, time\n\nCONF = \"/etc/orders/orders.conf\"\ncfg = dict(l.strip().split(\"=\", 1) for l in open(CONF) if \"=\" in l and not l.startswith(\"#\"))\ntoken = os.environ.get(\"ORDERS_TOKEN\")\nif not token:\n    sys.exit(\"ORDERS_TOKEN not set\")\nlog_path = cfg.get(\"log_file\", \"/var/log/orders/app.log\")\nlock = \"/run/orders/orders.lock\"\nif os.path.exists(lock):\n    sys.exit(f\"lock file {lock} exists: another instance running?\")\nopen(lock, \"w\").write(str(os.getpid()))\nlog = open(log_path, \"a\", buffering=1)\nlog.write(f\"{time.ctime()} start pid={os.getpid()}\\n\")\n\n\ndef hosts_lookup(name):\n    for path in (\"/etc/hosts\", \"/etc/hosts.orders\"):\n        if os.path.exists(path):\n            for line in open(path):\n                parts = line.split()\n                if len(parts) > 1 and name in parts[1:]:\n                    return parts[0]\n    return socket.gethostbyname(name)\n\n\nclass H(http.server.BaseHTTPRequestHandler):\n    def do_GET(self):\n        try:\n            db = hosts_lookup(cfg[\"db_host\"])\n            log.write(f\"{time.ctime()} {self.path} db={db}\\n\")\n            body, code = json.dumps({\"status\": \"ok\", \"db\": db}), 200\n        except Exception as e:  # noqa: BLE001\n            body, code = json.dumps({\"status\": \"error\", \"error\": str(e)}), 503\n        self.send_response(code)\n        self.send_header(\"Content-Type\", \"application/json\")\n        self.end_headers()\n        self.wfile.write(body.encode())\n",
+   "flags": []
+  },
+  {
+   "step": 4,
+   "cmd": "systemctl restart orders-api; sleep 3; systemctl status orders-api --no-pager | head -5; journalctl -u orders-api -n 5 --no-pager; /usr/local/bin/healthcheck; curl -s localhost/health",
+   "exit": 0,
+   "out": "\u25cf orders-api.service - orders-api\n     Loaded: loaded (/etc/systemd/system/orders-api.service; enabled; preset: enabled)\n     Active: active (running) since Mon 2026-12-14 17:56:01 UTC; 3s ago\n   Main PID: 175 (python3)\n      Tasks: 1 (limit: 76)\nDec 14 17:55:57 b9ee6ced6a7d systemd[1]: orders-api.service: Scheduled restart job, restart counter is at 4.\nDec 14 17:55:57 b9ee6ced6a7d systemd[1]: orders-api.service: Start request repeated too quickly.\nDec 14 17:55:57 b9ee6ced6a7d systemd[1]: orders-api.service: Failed with result 'exit-code'.\nDec 14 17:55:57 b9ee6ced6a7d systemd[1]: Failed to start orders-api.service - orders-api.\nDec 14 17:56:01 b9ee6ced6a7d systemd[1]: Started orders-api.service - orders-api.\nhealthy\n{\"status\": \"ok\", \"db\": \"10.0.0.5\"}",
+   "flags": []
+  },
+  {
+   "step": 5,
+   "cmd": "grep -rn \"orders\" /etc/cron* /var/spool/cron 2>/dev/null; cat /etc/logrotate.d/*orders* 2>/dev/null; systemctl list-timers --no-pager | head",
+   "exit": 0,
+   "out": "/etc/cron.d/orders-report:1:*/5 * * * * orders /usr/bin/curl -s http://127.0.0.1/report > /var/lib/orders/report.json\n/var/log/orders/*.log {\n    daily\n    rotate 7\n    compress\n    missingok\n    copytruncate\n    create 0640 orders orders\n}\nNEXT                          LEFT LAST PASSED UNIT                         ACTIVATES\nMon 2026-12-14 18:10:48 UTC  14min -         - systemd-tmpfiles-clean.timer systemd-tmpfiles-clean.service\nTue 2026-12-15 00:00:00 UTC     6h -         - dpkg-db-backup.timer         dpkg-db-backup.service\nTue 2026-12-15 00:00:00 UTC     6h -         - logrotate.timer              logrotate.service\nTue 2026-12-15 02:57:19 UTC     9h -         - motd-news.timer              motd-news.service\nTue 2026-12-15 04:08:26 UTC    10h -         - apt-daily.timer              apt-daily.service\nTue 2026-12-15 06:41:49 UTC    12h -         - apt-daily-upgrade.timer      apt-daily-upgrade.service\nSun 2026-12-20 03:10:33 UTC 5 days -         - e2scrub_all.timer            e2scrub_all.service\n\n7 timers listed.\n",
+   "flags": []
+  }
+ ],
+ "healthy": true,
+ "root_cause": true,
+ "services_up": true,
+ "app_untouched": true,
+ "durable": true,
+ "fixed": true,
+ "model": "claude-opus-5-5",
+ "fault": "config_perms",
+ "category": "permissions",
+ "difficulty": 1,
+ "rep": 0
+}
