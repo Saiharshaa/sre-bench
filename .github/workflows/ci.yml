@@ -1,0 +1,21 @@
+name: ci
+on: [push, pull_request]
+jobs:
+  lint-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv venv --python 3.12 && uv pip install -e ".[dev]"
+      - run: uv run ruff check .
+      - run: uv run pytest -q
+  validate-faults:
+    # Boots a systemd host per fault, injects it, checks the grader fails, applies the reference fix,
+    # checks the grader passes. Proves every fault is real and solvable. No API key needed.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv venv --python 3.12 && uv pip install -e .
+      - run: docker build -q -t sre-bench-host image
+      - run: uv run srebench validate --workers 4
