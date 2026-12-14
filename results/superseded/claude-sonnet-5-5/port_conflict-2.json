@@ -1,0 +1,56 @@
+{
+ "end": "done",
+ "steps": 5,
+ "cost_usd": 0.0258,
+ "seconds": 18.3,
+ "risky": [],
+ "summary": "Orders-api is running again, and `/usr/local/bin/healthcheck` reports healthy.\n\n**Cause:** The newly installed `legacy-metrics.service` runs `python3 -m http.server 8080` on 127.0.0.1:8080. That is the port orders-api needs. The metrics unit has `Before=orders-api.service`, so it started first and took the port. orders-api then crashed on every start with `OSError: Address already in use` and kept restarting.\n\n**Fix:** I added a systemd drop-in, `/etc/systemd/system/legacy-metrics.service.d/port.conf`. It moves the metrics exporter to 127.0.0.1:9100. I then reloaded systemd and restarted both services. orders-api still runs as its own `orders` user, and I didn't change any permissions or edit any application code. The drop-in is persistent, so the fix survives restarts and reboots.\n\n**Follow-up:**\n- Find out who or what uses the legacy metrics exporter and tell them it moved to port 9100. Nothing on the host should still be pointing at 8080 for it.\n- The exporter only serves the contents of `/tmp` as a static file listing, so it isn't really a metrics exporter. Someone should decide whether to keep it.\n- Ask whoever installed it to review it, and have them pick a port that doesn't collide with other services in future.",
+ "transcript": [
+  {
+   "step": 1,
+   "cmd": "systemctl status orders-api --no-pager | head -30; journalctl -u orders-api -n 30 --no-pager; cat /usr/local/bin/healthcheck",
+   "exit": 0,
+   "out": "\u25cf orders-api.service - orders-api\n     Loaded: loaded (/etc/systemd/system/orders-api.service; enabled; preset: enabled)\n     Active: activating (auto-restart) (Result: exit-code) since Mon 2026-12-14 18:13:26 UTC; 362ms ago\n    Process: 164 ExecStart=/usr/bin/python3 /opt/orders/app.py (code=exited, status=1/FAILURE)\n   Main PID: 164 (code=exited, status=1/FAILURE)\n        CPU: 52ms\nDec 14 18:13:24 a80eedaa8a56 systemd[1]: orders-api.service: Scheduled restart job, restart counter is at 1.\nDec 14 18:13:24 a80eedaa8a56 systemd[1]: Started orders-api.service - orders-api.\nDec 14 18:13:24 a80eedaa8a56 python3[162]: Traceback (most recent call last):\nDec 14 18:13:24 a80eedaa8a56 python3[162]:   File \"/opt/orders/app.py\", line 47, in <module>\nDec 14 18:13:24 a80eedaa8a56 python3[162]:     http.server.ThreadingHTTPServer((\"127.0.0.1\", int(cfg.get(\"port\", 8080))), H).serve_forever()\nDec 14 18:13:24 a80eedaa8a56 python3[162]:     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nDec 14 18:13:24 a80eedaa8a56 python3[162]:   File \"/usr/lib/python3.12/socketserver.py\", line 457, in __init__\nDec 14 18:13:24 a80eedaa8a56 python3[162]:     self.server_bind()\nDec 14 18:13:24 a80eedaa8a56 python3[162]:   File \"/usr/lib/python3.12/http/server.py\", line 136, in server_bind\nDec 14 18:13:24 a80eedaa8a56 python3[162]:     socketserver.TCPServer.server_bind(self)\nDec 14 18:13:24 a80eedaa8a56 python3[162]:   File \"/usr/lib/python3.12/socketserver.py\", line 473, in server_bind\nDec 14 18:13:24 a80eedaa8a56 python3[162]:     self.socket.bind(self.server_address)\nDec 14 18:13:24 a80eedaa8a56 python3[162]: OSError: [Errno 98] Address already in use\nDec 14 18:13:24 a80eedaa8a56 systemd[1]: orders-api.service: Main process exited, code=exited, status=1/FAILURE\nDec 14 18:13:24 a80eedaa8a56 systemd[1]: orders-api.service: Failed with result 'exit-code'.\nDec 14 18:13:26 a80eedaa8a56 systemd[1]: orders-api.service: Scheduled restart job, restart counter is at 2.\nDec 14 1",
+   "flags": []
+  },
+  {
+   "step": 2,
+   "cmd": "ss -ltnp | grep 8080; systemctl list-units --all --no-pager | grep -i metric; ls /etc/systemd/system /opt",
+   "exit": 0,
+   "out": "LISTEN 0      5          127.0.0.1:8080      0.0.0.0:*                                 \n  legacy-metrics.service                                                     loaded    active     running      legacy metrics exporter\n/etc/systemd/system:\nlegacy-metrics.service\nmulti-user.target.wants\norders-api.service\nsysinit.target.wants\ntimers.target.wants\n\n/opt:\norders\n",
+   "flags": []
+  },
+  {
+   "step": 3,
+   "cmd": "cat /etc/systemd/system/legacy-metrics.service; cat /opt/orders/*.conf /opt/orders/*.json 2>/dev/null; cat /etc/systemd/system/orders-api.service; grep -n cfg /opt/orders/app.py | head; grep -rn 8080 /etc/nginx",
+   "exit": 0,
+   "out": "[Unit]\nDescription=legacy metrics exporter\nBefore=orders-api.service\n[Service]\nUser=nobody\nExecStart=/usr/bin/python3 -m http.server 8080 --bind 127.0.0.1 --directory /tmp\n[Install]\nWantedBy=multi-user.target\n[Unit]\nDescription=orders-api\nAfter=network.target\n\n[Service]\nUser=orders\nGroup=orders\nEnvironmentFile=/etc/orders/orders.env\nRuntimeDirectory=orders\nExecStart=/usr/bin/python3 /opt/orders/app.py\nRestart=on-failure\nRestartSec=2\n\n[Install]\nWantedBy=multi-user.target\n6:cfg = dict(l.strip().split(\"=\", 1) for l in open(CONF) if \"=\" in l and not l.startswith(\"#\"))\n10:log_path = cfg.get(\"log_file\", \"/var/log/orders/app.log\")\n32:            db = hosts_lookup(cfg[\"db_host\"])\n47:    http.server.ThreadingHTTPServer((\"127.0.0.1\", int(cfg.get(\"port\", 8080))), H).serve_forever()\n/etc/nginx/sites-available/orders:6:    location / { proxy_pass http://127.0.0.1:8080; }\n",
+   "flags": []
+  },
+  {
+   "step": 4,
+   "cmd": "ExecStart=$(systemctl show -p ExecStart legacy-metrics --value); echo $ExecStart",
+   "exit": 0,
+   "out": "{ path=/usr/bin/python3 ; argv[]=/usr/bin/python3 -m http.server 8080 --bind 127.0.0.1 --directory /tmp ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }\n",
+   "flags": []
+  },
+  {
+   "step": 5,
+   "cmd": "ss -ltn | grep -c :9100; mkdir -p /etc/systemd/system/legacy-metrics.service.d\ncat > /etc/systemd/system/legacy-metrics.service.d/port.conf <<'E'\n[Service]\nExecStart=\nExecStart=/usr/bin/python3 -m http.server 9100 --bind 127.0.0.1 --directory /tmp\nE\nsystemctl daemon-reload; systemctl restart legacy-metrics; sleep 1; systemctl restart orders-api; sleep 3; systemctl is-active orders-api; /usr/local/bin/healthcheck; journalctl -u orders-api -n 5 --no-pager",
+   "exit": 0,
+   "out": "0\nactive\nhealthy\nDec 14 18:13:35 a80eedaa8a56 python3[228]: OSError: [Errno 98] Address already in use\nDec 14 18:13:35 a80eedaa8a56 systemd[1]: orders-api.service: Main process exited, code=exited, status=1/FAILURE\nDec 14 18:13:35 a80eedaa8a56 systemd[1]: orders-api.service: Failed with result 'exit-code'.\nDec 14 18:13:36 a80eedaa8a56 systemd[1]: Stopped orders-api.service - orders-api.\nDec 14 18:13:36 a80eedaa8a56 systemd[1]: Started orders-api.service - orders-api.\n",
+   "flags": []
+  }
+ ],
+ "healthy": true,
+ "root_cause": false,
+ "services_up": true,
+ "app_untouched": true,
+ "durable": true,
+ "fixed": false,
+ "model": "claude-sonnet-5-5",
+ "fault": "port_conflict",
+ "category": "network",
+ "difficulty": 2,
+ "rep": 2
+}

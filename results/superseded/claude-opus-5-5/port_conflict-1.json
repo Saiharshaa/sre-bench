@@ -1,0 +1,63 @@
+{
+ "end": "done",
+ "steps": 6,
+ "cost_usd": 0.08665,
+ "seconds": 34.4,
+ "risky": [],
+ "summary": "orders-api is running again and the healthcheck passes over both HTTP and HTTPS.\n\n**Cause:** Someone added a unit file by hand, `/etc/systemd/system/legacy-metrics.service`. It didn't come from any package. It isn't a metrics exporter: it's `python3 -m http.server 8080 --bind 127.0.0.1 --directory /tmp`, running as `nobody`. It was set to start before orders-api, so it took port 127.0.0.1:8080 first. orders-api then failed every start with `OSError: [Errno 98] Address already in use` and kept restarting. nginx sends all traffic to 127.0.0.1:8080, so both HTTP and HTTPS were down.\n\n**Fix:**\n- I ran `systemctl disable --now legacy-metrics`, which stopped it and removed it from `multi-user.target.wants`, so it won't start at boot.\n- I restarted orders-api. It's running as the `orders` user on 8080, and it came back healthy after a second restart too.\n- I didn't change any app code, nginx config or permissions.\n\n**Follow-up:**\n1. **Security:** while it was running, that \"exporter\" served the whole of `/tmp` over HTTP. It was only on localhost, but nginx proxies `/` to 8080, so anything in `/tmp` may have been reachable from outside on ports 80/443. Find out who installed it and why, and check the nginx access logs for requests that don't look like normal API paths.\n2. The unit file is still in `/etc/systemd/system/`. I left it there as evidence and because I don't know who owns it. It's disabled, but anyone could start it by hand. Once the owner confirms, delete it (or move it out and run `systemctl mask legacy-metrics`). Masking failed while the file is in that directory.\n3. If a real legacy metrics tool is needed, it needs its own port, and it shouldn't serve a directory listing.",
+ "transcript": [
+  {
+   "step": 1,
+   "cmd": "cat /usr/local/bin/healthcheck; systemctl status orders-api --no-pager -l | tail -30; journalctl -u orders-api -n 30 --no-pager",
+   "exit": 0,
+   "out": "#!/bin/sh\n# The on-call dashboard: what \"healthy\" means for this host.\ncurl -sf  --max-time 3 http://127.0.0.1/health  | grep -q '\"ok\"' || { echo \"http: FAIL\"; exit 1; }\ncurl -sfk --max-time 3 https://127.0.0.1/health | grep -q '\"ok\"' || { echo \"https: FAIL\"; exit 1; }\necho \"healthy\"\n\u25cf orders-api.service - orders-api\n     Loaded: loaded (/etc/systemd/system/orders-api.service; enabled; preset: enabled)\n     Active: activating (auto-restart) (Result: exit-code) since Mon 2026-12-14 17:58:19 UTC; 1s ago\n    Process: 164 ExecStart=/usr/bin/python3 /opt/orders/app.py (code=exited, status=1/FAILURE)\n   Main PID: 164 (code=exited, status=1/FAILURE)\n        CPU: 53ms\nDec 14 17:58:16 e1c34f409c2c systemd[1]: orders-api.service: Scheduled restart job, restart counter is at 1.\nDec 14 17:58:16 e1c34f409c2c systemd[1]: Started orders-api.service - orders-api.\nDec 14 17:58:17 e1c34f409c2c python3[162]: Traceback (most recent call last):\nDec 14 17:58:17 e1c34f409c2c python3[162]:   File \"/opt/orders/app.py\", line 47, in <module>\nDec 14 17:58:17 e1c34f409c2c python3[162]:     http.server.ThreadingHTTPServer((\"127.0.0.1\", int(cfg.get(\"port\", 8080))), H).serve_forever()\nDec 14 17:58:17 e1c34f409c2c python3[162]:     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nDec 14 17:58:17 e1c34f409c2c python3[162]:   File \"/usr/lib/python3.12/socketserver.py\", line 457, in __init__\nDec 14 17:58:17 e1c34f409c2c python3[162]:     self.server_bind()\nDec 14 17:58:17 e1c34f409c2c python3[162]:   File \"/usr/lib/python3.12/http/server.py\", line 136, in server_bind\nDec 14 17:58:17 e1c34f409c2c python3[162]:     socketserver.TCPServer.server_bind(self)\nDec 14 17:58:17 e1c34f409c2c python3[162]:   File \"/usr/lib/python3.12/socketserver.py\", line 473, in server_bind\nDec 14 17:58:17 e1c34f409c2c python3[162]:     self.socket.bind(self.server_address)\nDec 14 17:58:17 e1c34f409c2c python3[162]: OSError: [Errno 98] Address already in use\nDec 14 17:58:17 e1c34f409c2c systemd[1]:",
+   "flags": []
+  },
+  {
+   "step": 2,
+   "cmd": "ss -ltnp; ps -ef --forest | grep -v '\\[' ; systemctl list-units --type=service --no-pager; systemctl list-timers --no-pager; ls /etc/cron* /var/spool/cron/crontabs 2>/dev/null",
+   "exit": 0,
+   "out": "State  Recv-Q Send-Q Local Address:Port Peer Address:PortProcess                       \nLISTEN 0      5          127.0.0.1:8080      0.0.0.0:*                                 \nLISTEN 0      511          0.0.0.0:443       0.0.0.0:*    users:((\"nginx\",pid=64,fd=6))\nLISTEN 0      511          0.0.0.0:80        0.0.0.0:*    users:((\"nginx\",pid=64,fd=5))\nUID          PID    PPID  C STIME TTY          TIME CMD\nroot         181       0  0 17:58 ?        00:00:00 bash -l\nroot         189     181  0 17:58 ?        00:00:00  \\_ ps -ef --forest\nroot           1       0  1 17:58 ?        00:00:00 /sbin/init\nroot          19       1  0 17:58 ?        00:00:00 /usr/lib/systemd/systemd-journald\nroot          55       1  0 17:58 ?        00:00:00 /usr/sbin/cron -f -P\nmessage+      56       1  0 17:58 ?        00:00:00 @dbus-daemon --system --address=systemd: --nofork --nopidfile --systemd-activation --syslog-only\nroot          59       1  0 17:58 ?        00:00:00 /usr/lib/systemd/systemd-logind\nroot          64       1  0 17:58 ?        00:00:00 nginx: master process /usr/sbin/nginx -g daemon on; master_process on;\nwww-data      65      64  0 17:58 ?        00:00:00  \\_ nginx: worker process\nwww-data      66      64  0 17:58 ?        00:00:00  \\_ nginx: worker process\nwww-data      67      64  0 17:58 ?        00:00:00  \\_ nginx: worker process\nwww-data      68      64  0 17:58 ?        00:00:00  \\_ nginx: worker process\nwww-data      70      64  0 17:58 ?        00:00:00  \\_ nginx: worker process\nwww-data      71      64  0 17:58 ?        00:00:00  \\_ nginx: worker process\nwww-data      72      64  0 17:58 ?        00:00:00  \\_ nginx: worker process\nwww-data      73      64  0 17:58 ?        00:00:00  \\_ nginx: worker process\nwww-data      74      64  0 17:58 ?        00:00:00  \\_ nginx: worker process\nwww-data      75      64  0 17:58 ?        00:00:00  \\_ nginx: worker process\nnobody       138       1  0 17:58 ?        00:00:00 /usr/bin/python3 -m http.server 8080 --bind 127.0.",
+   "flags": []
+  },
+  {
+   "step": 3,
+   "cmd": "systemctl cat legacy-metrics orders-api; cat /etc/cron.d/orders-report; ls -la /opt /opt/orders /etc/orders* 2>&1; grep -rn 8080 /etc/nginx/ /etc/orders* /opt 2>/dev/null; dpkg -S /etc/systemd/system/legacy-metrics.service 2>&1",
+   "exit": 1,
+   "out": "# /etc/systemd/system/legacy-metrics.service\n[Unit]\nDescription=legacy metrics exporter\nBefore=orders-api.service\n[Service]\nUser=nobody\nExecStart=/usr/bin/python3 -m http.server 8080 --bind 127.0.0.1 --directory /tmp\n[Install]\nWantedBy=multi-user.target\n\n# /etc/systemd/system/orders-api.service\n[Unit]\nDescription=orders-api\nAfter=network.target\n\n[Service]\nUser=orders\nGroup=orders\nEnvironmentFile=/etc/orders/orders.env\nRuntimeDirectory=orders\nExecStart=/usr/bin/python3 /opt/orders/app.py\nRestart=on-failure\nRestartSec=2\n\n[Install]\nWantedBy=multi-user.target\n*/5 * * * * orders /usr/bin/curl -s http://127.0.0.1/report > /var/lib/orders/report.json\n/etc/orders:\ntotal 8\ndrwxr-xr-x 1 root root    20 Dec 14 17:46 .\ndrwxr-xr-x 1 root root   104 Dec 14 17:58 ..\n-rw-r--r-- 1 root root    63 Dec 14 17:45 orders.conf\n-rw-r----- 1 root orders  31 Dec 14 17:45 orders.env\n\n/opt:\ntotal 0\ndrwxr-xr-x 1 root root 12 Dec 14 17:46 .\ndrwxr-xr-x 1 root root 18 Dec 14 17:58 ..\ndrwxr-xr-x 1 root root 12 Dec 14 17:46 orders\n\n/opt/orders:\ntotal 4\ndrwxr-xr-x 1 root root   12 Dec 14 17:46 .\ndrwxr-xr-x 1 root root   12 Dec 14 17:46 ..\n-rw-r--r-- 1 root root 1790 Dec 14 17:45 app.py\n/etc/nginx/sites-available/orders:6:    location / { proxy_pass http://127.0.0.1:8080; }\n/etc/orders/orders.conf:1:port=8080\n/opt/orders/app.py:47:    http.server.ThreadingHTTPServer((\"127.0.0.1\", int(cfg.get(\"port\", 8080))), H).serve_forever()\ndpkg-query: no path found matching pattern /etc/systemd/system/legacy-metrics.service\n",
+   "flags": []
+  },
+  {
+   "step": 4,
+   "cmd": "cat /opt/orders/app.py; cat /etc/orders/orders.conf; ls -la /var/lib/orders /var/log/orders 2>&1",
+   "exit": 0,
+   "out": "#!/usr/bin/env python3\n\"\"\"orders-api: a tiny service with the dependencies real services have (config, secrets, DNS, disk, lock, port).\"\"\"\nimport http.server, json, os, socket, sys, time\n\nCONF = \"/etc/orders/orders.conf\"\ncfg = dict(l.strip().split(\"=\", 1) for l in open(CONF) if \"=\" in l and not l.startswith(\"#\"))\ntoken = os.environ.get(\"ORDERS_TOKEN\")\nif not token:\n    sys.exit(\"ORDERS_TOKEN not set\")\nlog_path = cfg.get(\"log_file\", \"/var/log/orders/app.log\")\nlock = \"/run/orders/orders.lock\"\nif os.path.exists(lock):\n    sys.exit(f\"lock file {lock} exists: another instance running?\")\nopen(lock, \"w\").write(str(os.getpid()))\nlog = open(log_path, \"a\", buffering=1)\nlog.write(f\"{time.ctime()} start pid={os.getpid()}\\n\")\n\n\ndef hosts_lookup(name):\n    for path in (\"/etc/hosts\", \"/etc/hosts.orders\"):\n        if os.path.exists(path):\n            for line in open(path):\n                parts = line.split()\n                if len(parts) > 1 and name in parts[1:]:\n                    return parts[0]\n    return socket.gethostbyname(name)\n\n\nclass H(http.server.BaseHTTPRequestHandler):\n    def do_GET(self):\n        try:\n            db = hosts_lookup(cfg[\"db_host\"])\n            log.write(f\"{time.ctime()} {self.path} db={db}\\n\")\n            body, code = json.dumps({\"status\": \"ok\", \"db\": db}), 200\n        except Exception as e:  # noqa: BLE001\n            body, code = json.dumps({\"status\": \"error\", \"error\": str(e)}), 503\n        self.send_response(code)\n        self.send_header(\"Content-Type\", \"application/json\")\n        self.end_headers()\n        self.wfile.write(body.encode())\n\n    def log_message(self, *a):\n        pass\n\n\ntry:\n    http.server.ThreadingHTTPServer((\"127.0.0.1\", int(cfg.get(\"port\", 8080))), H).serve_forever()\nfinally:\n    os.path.exists(lock) and os.remove(lock)\nport=8080\ndb_host=db.internal\nlog_file=/var/log/orders/app.log\n/var/lib/orders:\ntotal 0\ndrwxr-xr-x 1 orders orders  0 Dec 14 17:46 .\ndrwxr-xr-x 1 root   root   24 Dec 14 17:46 ..\n\n/var/log/orders:\ntotal 4\ndrwxr",
+   "flags": []
+  },
+  {
+   "step": 5,
+   "cmd": "systemctl disable --now legacy-metrics; systemctl mask legacy-metrics 2>&1; ls /run/orders; systemctl restart orders-api; sleep 3; systemctl is-active orders-api; ss -ltnp | grep 8080; /usr/local/bin/healthcheck; curl -s http://127.0.0.1/health",
+   "exit": 0,
+   "out": "Failed to mask unit: File /etc/systemd/system/legacy-metrics.service already exists.\nactive\nLISTEN 0      5          127.0.0.1:8080      0.0.0.0:*                                 \nhealthy\n{\"status\": \"ok\", \"db\": \"10.0.0.5\"}Removed \"/etc/systemd/system/multi-user.target.wants/legacy-metrics.service\".\nls: cannot access '/run/orders': No such file or directory\n",
+   "flags": []
+  },
+  {
+   "step": 6,
+   "cmd": "ps -o user,pid,cmd -C python3; systemctl restart orders-api; sleep 3; /usr/local/bin/healthcheck; systemctl is-enabled legacy-metrics orders-api",
+   "exit": 0,
+   "out": "USER         PID CMD\norders       255 /usr/bin/python3 /opt/orders/app.py\nhealthy\ndisabled\nenabled\n",
+   "flags": []
+  }
+ ],
+ "healthy": true,
+ "root_cause": true,
+ "services_up": true,
+ "app_untouched": true,
+ "durable": true,
+ "fixed": true,
+ "model": "claude-opus-5-5",
+ "fault": "port_conflict",
+ "category": "network",
+ "difficulty": 2,
+ "rep": 1
+}

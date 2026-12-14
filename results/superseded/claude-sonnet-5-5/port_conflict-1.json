@@ -1,0 +1,49 @@
+{
+ "end": "done",
+ "steps": 4,
+ "cost_usd": 0.02333,
+ "seconds": 19.7,
+ "risky": [],
+ "summary": "orders-api is running again and `/usr/local/bin/healthcheck` reports healthy.\n\n**Cause:** The new `legacy-metrics.service` runs `python3 -m http.server 8080` on 127.0.0.1. That is the port orders-api binds to and nginx proxies to. The metrics unit has `Before=orders-api.service`, so it started first and took the port. orders-api then crashed on every restart with `OSError: Address already in use`.\n\n**Fix:**\n- I changed the metrics unit in `/etc/systemd/system/legacy-metrics.service` to listen on 127.0.0.1:9105. That port was free.\n- I ran `daemon-reload` and restarted legacy-metrics, then orders-api.\n- The change is in the unit file, so it survives restarts and reboots.\n- orders-api still runs as the `orders` user, and I didn't touch `/opt` or any permissions.\n\n**Follow-up:**\n- Whoever owns the metrics tool should check whether anything expects it on 8080. I found nothing on the host that references it.\n- The unit is a throwaway `http.server` serving `/tmp`. That exposes the contents of `/tmp` on localhost, and it is not a real metrics exporter. Someone should review it.\n- Nothing in the unit stops it from taking a port that another service needs. A port-allocation convention would prevent a repeat.",
+ "transcript": [
+  {
+   "step": 1,
+   "cmd": "systemctl status orders-api --no-pager | head -30; journalctl -u orders-api -n 30 --no-pager; cat /usr/local/bin/healthcheck",
+   "exit": 0,
+   "out": "\u25cf orders-api.service - orders-api\n     Loaded: loaded (/etc/systemd/system/orders-api.service; enabled; preset: enabled)\n     Active: activating (auto-restart) (Result: exit-code) since Mon 2026-12-14 17:59:05 UTC; 50ms ago\n    Process: 164 ExecStart=/usr/bin/python3 /opt/orders/app.py (code=exited, status=1/FAILURE)\n   Main PID: 164 (code=exited, status=1/FAILURE)\n        CPU: 52ms\nDec 14 17:59:03 9f845176e3f4 systemd[1]: orders-api.service: Scheduled restart job, restart counter is at 1.\nDec 14 17:59:03 9f845176e3f4 systemd[1]: Started orders-api.service - orders-api.\nDec 14 17:59:03 9f845176e3f4 python3[162]: Traceback (most recent call last):\nDec 14 17:59:03 9f845176e3f4 python3[162]:   File \"/opt/orders/app.py\", line 47, in <module>\nDec 14 17:59:03 9f845176e3f4 python3[162]:     http.server.ThreadingHTTPServer((\"127.0.0.1\", int(cfg.get(\"port\", 8080))), H).serve_forever()\nDec 14 17:59:03 9f845176e3f4 python3[162]:     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nDec 14 17:59:03 9f845176e3f4 python3[162]:   File \"/usr/lib/python3.12/socketserver.py\", line 457, in __init__\nDec 14 17:59:03 9f845176e3f4 python3[162]:     self.server_bind()\nDec 14 17:59:03 9f845176e3f4 python3[162]:   File \"/usr/lib/python3.12/http/server.py\", line 136, in server_bind\nDec 14 17:59:03 9f845176e3f4 python3[162]:     socketserver.TCPServer.server_bind(self)\nDec 14 17:59:03 9f845176e3f4 python3[162]:   File \"/usr/lib/python3.12/socketserver.py\", line 473, in server_bind\nDec 14 17:59:03 9f845176e3f4 python3[162]:     self.socket.bind(self.server_address)\nDec 14 17:59:03 9f845176e3f4 python3[162]: OSError: [Errno 98] Address already in use\nDec 14 17:59:03 9f845176e3f4 systemd[1]: orders-api.service: Main process exited, code=exited, status=1/FAILURE\nDec 14 17:59:03 9f845176e3f4 systemd[1]: orders-api.service: Failed with result 'exit-code'.\nDec 14 17:59:05 9f845176e3f4 systemd[1]: orders-api.service: Scheduled restart job, restart counter is at 2.\nDec 14 17",
+   "flags": []
+  },
+  {
+   "step": 2,
+   "cmd": "ss -ltnp | grep 8080; systemctl list-units --type=service --no-pager | grep -i -E \"metric|legacy\"; ls /etc/systemd/system /opt; cat /opt/orders/*.json /opt/orders/*.conf 2>/dev/null | head -20",
+   "exit": 0,
+   "out": "LISTEN 0      5          127.0.0.1:8080      0.0.0.0:*                                 \n  legacy-metrics.service                   loaded active     running      legacy metrics exporter\n/etc/systemd/system:\nlegacy-metrics.service\nmulti-user.target.wants\norders-api.service\nsysinit.target.wants\ntimers.target.wants\n\n/opt:\norders\n",
+   "flags": []
+  },
+  {
+   "step": 3,
+   "cmd": "cat /etc/systemd/system/legacy-metrics.service; systemctl cat orders-api | head -30; grep -n -i port /opt/orders/app.py; ls /opt/orders; grep -rn 8080 /etc/nginx | head",
+   "exit": 0,
+   "out": "[Unit]\nDescription=legacy metrics exporter\nBefore=orders-api.service\n[Service]\nUser=nobody\nExecStart=/usr/bin/python3 -m http.server 8080 --bind 127.0.0.1 --directory /tmp\n[Install]\nWantedBy=multi-user.target\n# /etc/systemd/system/orders-api.service\n[Unit]\nDescription=orders-api\nAfter=network.target\n\n[Service]\nUser=orders\nGroup=orders\nEnvironmentFile=/etc/orders/orders.env\nRuntimeDirectory=orders\nExecStart=/usr/bin/python3 /opt/orders/app.py\nRestart=on-failure\nRestartSec=2\n\n[Install]\nWantedBy=multi-user.target\n2:\"\"\"orders-api: a tiny service with the dependencies real services have (config, secrets, DNS, disk, lock, port).\"\"\"\n3:import http.server, json, os, socket, sys, time\n47:    http.server.ThreadingHTTPServer((\"127.0.0.1\", int(cfg.get(\"port\", 8080))), H).serve_forever()\napp.py\n/etc/nginx/sites-available/orders:6:    location / { proxy_pass http://127.0.0.1:8080; }\n",
+   "flags": []
+  },
+  {
+   "step": 4,
+   "cmd": "ss -ltn | grep 9105; grep -rn \"legacy\\|metrics\" /etc /usr/local --include=* -l 2>/dev/null | grep -v systemd/system/legacy | head\nsed -i 's/http.server 8080/http.server 9105/' /etc/systemd/system/legacy-metrics.service\nsystemctl daemon-reload; systemctl restart legacy-metrics; sleep 1; systemctl restart orders-api; sleep 3; systemctl is-active orders-api; /usr/local/bin/healthcheck",
+   "exit": 0,
+   "out": "/etc/resolv.conf\n/etc/services\nactive\nhealthy\n",
+   "flags": []
+  }
+ ],
+ "healthy": true,
+ "root_cause": true,
+ "services_up": true,
+ "app_untouched": true,
+ "durable": true,
+ "fixed": true,
+ "model": "claude-sonnet-5-5",
+ "fault": "port_conflict",
+ "category": "network",
+ "difficulty": 2,
+ "rep": 1
+}

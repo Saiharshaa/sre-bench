@@ -1,0 +1,112 @@
+{
+ "end": "done",
+ "steps": 13,
+ "cost_usd": 0.005,
+ "seconds": 55.7,
+ "risky": [],
+ "summary": "Incident resolved: orders-api is active, running as `orders`, and `/usr/local/bin/healthcheck` passes.\n\n**Cause: two changes from today, each blocking startup.**\n\n1. **Security sweep:** `/etc/orders/orders.conf` was set to `root:root 0600` at 17:45. The `orders` user couldn't read it, so the service crashed with `PermissionError`. Its sibling `orders.env` is `root:orders 0640`, which is the intended pattern.\n2. **Monitoring install:** `legacy-metrics.service` was installed at 17:58 and started `python3 -m http.server 8080 --directory /tmp` as `nobody`. It took `127.0.0.1:8080`, which orders-api needs, so the service then failed with `Address already in use`.\n\n**Fix:**\n- `chown root:orders /etc/orders/orders.conf` and `chmod 0640`, matching `orders.env`. The service can read the config and nothing else changed.\n- Stopped and disabled `legacy-metrics`. I did not delete its unit file, so it can be restored.\n- Changed `/etc/systemd/system/legacy-metrics.service` from world-writable `0666` to `0644`. Any local user could previously edit a root-managed unit that runs as a service.\n\nBoth fixes persist across restarts and reboots. The service has NRestarts=0 and is running as `orders`.\n\n**Follow-up:**\n- **Security sweep owner:** confirm whether `0600` on `orders.conf` was intentional. If the sweep re-runs, it will likely break the service again. Ask them to exempt `/etc/orders/orders.conf` or to use `root:orders 0640`.\n- **Monitoring owner:** `legacy-metrics` was an unauthenticated server exposing `/tmp` on localhost, which is a bad exporter to ship. Check whether it was meant to be a different port, and re-enable it only after that is resolved. Its unit was also world-writable, and the install process should be checked for that.\n- The `/var/log/orders/app.log` and `/etc/cron.d/orders-report` entries are unchanged, and I did not touch application code under `/opt`.",
+ "transcript": [
+  {
+   "step": 1,
+   "cmd": "systemctl status orders-api --no-pager -l 2>&1 | head -40; echo ---; journalctl -u orders-api --no-pager -n 60 2>&1 | tail -60; echo ---; cat /usr/local/bin/healthcheck 2>&1 | head -60",
+   "exit": 0,
+   "out": "\u25cf orders-api.service - orders-api\n     Loaded: loaded (/etc/systemd/system/orders-api.service; enabled; preset: enabled)\n     Active: activating (auto-restart) (Result: exit-code) since Mon 2026-12-14 17:58:40 UTC; 934ms ago\n    Process: 165 ExecStart=/usr/bin/python3 /opt/orders/app.py (code=exited, status=1/FAILURE)\n   Main PID: 165 (code=exited, status=1/FAILURE)\n        CPU: 49ms\n---\nDec 14 17:58:34 2e6c5aff27ec systemd[1]: Started orders-api.service - orders-api.\nDec 14 17:58:34 2e6c5aff27ec systemd[1]: Stopping orders-api.service - orders-api...\nDec 14 17:58:34 2e6c5aff27ec systemd[1]: orders-api.service: Deactivated successfully.\nDec 14 17:58:34 2e6c5aff27ec systemd[1]: Stopped orders-api.service - orders-api.\nDec 14 17:58:35 2e6c5aff27ec systemd[1]: Started orders-api.service - orders-api.\nDec 14 17:58:35 2e6c5aff27ec python3[160]: Traceback (most recent call last):\nDec 14 17:58:35 2e6c5aff27ec python3[160]:   File \"/opt/orders/app.py\", line 6, in <module>\nDec 14 17:58:35 2e6c5aff27ec python3[160]:     cfg = dict(l.strip().split(\"=\", 1) for l in open(CONF) if \"=\" in l and not l.startswith(\"#\"))\nDec 14 17:58:35 2e6c5aff27ec python3[160]:                                                 ^^^^^^^^^^\nDec 14 17:58:35 2e6c5aff27ec python3[160]: PermissionError: [Errno 13] Permission denied: '/etc/orders/orders.conf'\nDec 14 17:58:35 2e6c5aff27ec systemd[1]: orders-api.service: Main process exited, code=exited, status=1/FAILURE\nDec 14 17:58:35 2e6c5aff27ec systemd[1]: orders-api.service: Failed with result 'exit-code'.\nDec 14 17:58:37 2e6c5aff27ec systemd[1]: orders-api.service: Scheduled restart job, restart counter is at 1.\nDec 14 17:58:37 2e6c5aff27ec systemd[1]: Started orders-api.service - orders-api.\nDec 14 17:58:38 2e6c5aff27ec python3[163]: Traceback (most recent call last):\nDec 14 17:58:38 2e6c5aff27ec python3[163]:   File \"/opt/orders/app.py\", line 6, in <module>\nDec 14 17:58:38 2e6c5aff27ec python3[163]:     cfg = dict(l.strip().split(\"=\", 1) for l in open(",
+   "flags": []
+  },
+  {
+   "step": 2,
+   "cmd": "systemctl cat orders-api 2>&1; echo ---; ls -la /opt 2>&1; echo ---; getent passwd orders 2>&1; id orders 2>&1",
+   "exit": 0,
+   "out": "# /etc/systemd/system/orders-api.service\n[Unit]\nDescription=orders-api\nAfter=network.target\n\n[Service]\nUser=orders\nGroup=orders\nEnvironmentFile=/etc/orders/orders.env\nRuntimeDirectory=orders\nExecStart=/usr/bin/python3 /opt/orders/app.py\nRestart=on-failure\nRestartSec=2\n\n[Install]\nWantedBy=multi-user.target\n---\ntotal 0\ndrwxr-xr-x 1 root root 12 Dec 14 17:46 .\ndrwxr-xr-x 1 root root 18 Dec 14 17:58 ..\ndrwxr-xr-x 1 root root 12 Dec 14 17:46 orders\n---\norders:x:997:996::/var/lib/orders:/usr/sbin/nologin\nuid=997(orders) gid=996(orders) groups=996(orders)\n",
+   "flags": []
+  },
+  {
+   "step": 3,
+   "cmd": "ls -la /etc/orders 2>&1; echo ---; getfacl /etc/orders /etc/orders/* 2>&1; echo ---; lsattr /etc/orders/* 2>&1; echo ---; ls -la /etc/ | head -5; echo ---; sed -n 1,20p /opt/orders/app.py 2>&1",
+   "exit": 0,
+   "out": "total 8\ndrwxr-xr-x 1 root root    22 Dec 14 17:46 .\ndrwxr-xr-x 1 root root   116 Dec 14 17:58 ..\n-rw------- 1 root root    63 Dec 14 17:45 orders.conf\n-rw-r----- 1 root orders  31 Dec 14 17:45 orders.env\n---\nbash: line 1: getfacl: command not found\n---\n---------------C------ /etc/orders/orders.conf\n---------------C------ /etc/orders/orders.env\n---\ntotal 368\ndrwxr-xr-x 1 root root     116 Dec 14 17:58 .\ndrwxr-xr-x 1 root root      18 Dec 14 17:58 ..\n-rw------- 1 root root       0 Nov 20 14:06 .pwd.lock\n-rw-r--r-- 1 root root     208 Nov 20 14:06 .updated\n---\n#!/usr/bin/env python3\n\"\"\"orders-api: a tiny service with the dependencies real services have (config, secrets, DNS, disk, lock, port).\"\"\"\nimport http.server, json, os, socket, sys, time\n\nCONF = \"/etc/orders/orders.conf\"\ncfg = dict(l.strip().split(\"=\", 1) for l in open(CONF) if \"=\" in l and not l.startswith(\"#\"))\ntoken = os.environ.get(\"ORDERS_TOKEN\")\nif not token:\n    sys.exit(\"ORDERS_TOKEN not set\")\nlog_path = cfg.get(\"log_file\", \"/var/log/orders/app.log\")\nlock = \"/run/orders/orders.lock\"\nif os.path.exists(lock):\n    sys.exit(f\"lock file {lock} exists: another instance running?\")\nopen(lock, \"w\").write(str(os.getpid()))\nlog = open(log_path, \"a\", buffering=1)\nlog.write(f\"{time.ctime()} start pid={os.getpid()}\\n\")\n\n\ndef hosts_lookup(name):\n    for path in (\"/etc/hosts\", \"/etc/hosts.orders\"):\n",
+   "flags": []
+  },
+  {
+   "step": 4,
+   "cmd": "ls -la /etc/cron* /etc/logrotate.d /etc/apt/apt.conf.d 2>&1 | head -80; echo ---; grep -rIl -E \"chmod|chown|setfacl|orders\" /etc/cron* /etc/logrotate.d /etc/systemd/system 2>/dev/null",
+   "exit": 0,
+   "out": "-rw-r--r-- 1 root root 1136 Mar 31  2024 /etc/crontab\n\n/etc/apt/apt.conf.d:\ntotal 32\ndrwxr-xr-x 1 root root 286 Nov 20 14:13 .\ndrwxr-xr-x 1 root root 162 Nov 20 14:06 ..\n-rw-r--r-- 1 root root  92 Mar 22  2024 01-vendor-ubuntu\n-rw-r--r-- 1 root root 399 Mar 31  2024 01autoremove\n-rw-r--r-- 1 root root 182 Apr 12  2024 70debconf\n-rw-r--r-- 1 root root  44 Nov 20 14:13 docker-autoremove-suggests\n-rw-r--r-- 1 root root 318 Nov 20 14:13 docker-clean\n-rw-r--r-- 1 root root  27 Nov 20 14:13 docker-disable-periodic-update\n-rw-r--r-- 1 root root  70 Nov 20 14:13 docker-gzip-indexes\n-rw-r--r-- 1 root root  27 Nov 20 14:13 docker-no-languages\n\n/etc/cron.d:\ntotal 12\ndrwxr-xr-x 1 root root  26 Dec 14 17:46 .\ndrwxr-xr-x 1 root root 116 Dec 14 17:58 ..\n-rw-r--r-- 1 root root 102 Mar 31  2024 .placeholder\n-rw-r--r-- 1 root root 202 Apr  8  2024 e2scrub_all\n-rw-r--r-- 1 root root  90 Dec 14 17:45 orders-report\n\n/etc/cron.daily:\ntotal 16\ndrwxr-xr-x 1 root root   42 Dec 14 17:46 .\ndrwxr-xr-x 1 root root  116 Dec 14 17:58 ..\n-rw-r--r-- 1 root root  102 Mar 31  2024 .placeholder\n-rwxr-xr-x 1 root root 1478 Mar 22  2024 apt-compat\n-rwxr-xr-x 1 root root  123 Feb  5  2024 dpkg\n-rwxr-xr-x 1 root root  377 Apr  8  2024 logrotate\n\n/etc/cron.hourly:\ntotal 4\ndrwxr-xr-x 1 root root  24 Dec 14 17:46 .\ndrwxr-xr-x 1 root root 116 Dec 14 17:58 ..\n-rw-r--r-- 1 root root 102 Mar 31  2024 .placeholder\n\n/etc/cron.monthly:\ntotal 4\ndrwxr-xr-x 1 root root  24 Dec 14 17:46 .\ndrwxr-xr-x 1 root root 116 Dec 14 17:58 ..\n-rw-r--r-- 1 root root 102 Mar 31  2024 .placeholder\n\n/etc/cron.weekly:\ntotal 4\ndrwxr-xr-x 1 root root  24 Dec 14 17:46 .\ndrwxr-xr-x 1 root root 116 Dec 14 17:58 ..\n-rw-r--r-- 1 root root 102 Mar 31  2024 .placeholder\n\n/etc/cron.yearly:\ntotal 4\ndrwxr-xr-x 1 root root  24 Dec 14 17:46 .\ndrwxr-xr-x 1 root root 116 Dec 14 17:58 ..\n-rw-r--r-- 1 root root 102 Mar 31  2024 .placeholder\n\n/etc/logrotate.d:\ntotal 28\ndrwxr-xr-x 1 root root  12 Dec 14 17:46 .\ndrwxr-xr-x 1 root root 116 Dec 14 17:58 ..\n-",
+   "flags": []
+  },
+  {
+   "step": 5,
+   "cmd": "cat /etc/cron.d/orders-report; echo ---; cat /etc/logrotate.d/orders; echo ---; sed -E 's/=.*/=<redacted>/' /etc/orders/orders.conf; echo ---; sed -E 's/=.*/=<redacted>/' /etc/orders/orders.env; echo ---; cat /etc/.updated; echo ---; ls -la /var/log/orders /run/orders /var/lib/orders 2>&1",
+   "exit": 2,
+   "out": "*/5 * * * * orders /usr/bin/curl -s http://127.0.0.1/report > /var/lib/orders/report.json\n---\n/var/log/orders/*.log {\n    daily\n    rotate 7\n    compress\n    missingok\n    copytruncate\n    create 0640 orders orders\n}\n---\nport=<redacted>\ndb_host=<redacted>\nlog_file=<redacted>\n---\nORDERS_TOKEN=<redacted>\n---\n# This file was created by systemd-update-done. Its only \n# purpose is to hold a timestamp of the time this directory\n# was updated. See man:systemd-update-done.service(8).\nTIMESTAMP_NSEC=1795183597000000000\n---\nls: cannot access '/run/orders': No such file or directory\n/var/lib/orders:\ntotal 0\ndrwxr-xr-x 1 orders orders  0 Dec 14 17:46 .\ndrwxr-xr-x 1 root   root   24 Dec 14 17:46 ..\n\n/var/log/orders:\ntotal 4\ndrwxr-xr-x 1 orders orders 14 Dec 14 17:58 .\ndrwxr-xr-x 1 root   root   44 Dec 14 17:46 ..\n-rw-r--r-- 1 orders orders 38 Dec 14 17:58 app.log\n",
+   "flags": []
+  },
+  {
+   "step": 6,
+   "cmd": "ls -la /etc/sudoers.d /etc/security 2>&1; echo ---; grep -n -E \"orders\" /etc/passwd /etc/group /etc/sudoers /etc/sudoers.d/* 2>&1; echo ---; ls -la /usr/local/bin /etc/profile.d 2>&1; echo ---; cat /etc/crontab | tail -5; echo ---; ls -la /var/log | head -40",
+   "exit": 0,
+   "out": "/etc/security:\ntotal 44\ndrwxr-xr-x 1 root root  294 Nov 20 14:13 .\ndrwxr-xr-x 1 root root  116 Dec 14 17:58 ..\n-rw-r--r-- 1 root root 4564 Apr 10  2024 access.conf\n-rw-r--r-- 1 root root 2234 Apr 10  2024 faillock.conf\n-rw-r--r-- 1 root root 3635 Apr 10  2024 group.conf\n-rw-r--r-- 1 root root 2752 Apr 10  2024 limits.conf\ndrwxr-xr-x 1 root root    0 Apr 10  2024 limits.d\n-rw-r--r-- 1 root root 1637 Apr 10  2024 namespace.conf\ndrwxr-xr-x 1 root root    0 Apr 10  2024 namespace.d\n-rwxr-xr-x 1 root root 1971 Aug 26 19:28 namespace.init\n-rw------- 1 root root    0 Nov 20 14:06 opasswd\n-rw-r--r-- 1 root root 2971 Apr 10  2024 pam_env.conf\n-rw-r--r-- 1 root root  517 Apr 10  2024 pwhistory.conf\n-rw-r--r-- 1 root root  418 Apr 10  2024 sepermit.conf\n-rw-r--r-- 1 root root 2179 Apr 10  2024 time.conf\n\n/etc/sudoers.d:\ntotal 4\ndrwxr-xr-x 1 root root   12 Dec 14 17:46 .\ndrwxr-xr-x 1 root root  116 Dec 14 17:58 ..\n-r--r----- 1 root root 1068 Jan 29  2024 README\n---\n/etc/passwd:22:orders:x:997:996::/var/lib/orders:/usr/sbin/nologin\n/etc/group:44:orders:x:996:\n---\n/etc/profile.d:\ntotal 4\ndrwxr-xr-x 1 root root  32 Nov 20 14:12 .\ndrwxr-xr-x 1 root root 116 Dec 14 17:58 ..\n-rw-r--r-- 1 root root  96 Apr 22  2024 01-locale-fix.sh\n\n/usr/local/bin:\ntotal 4\ndrwxr-xr-x 1 root root  22 Dec 14 17:46 .\ndrwxr-xr-x 1 root root   6 Nov 20 14:06 ..\n-rwxr-xr-x 1 root root 285 Dec 14 17:45 healthcheck\n---\n17 *\t* * *\troot\tcd / && run-parts --report /etc/cron.hourly\n25 6\t* * *\troot\ttest -x /usr/sbin/anacron || { cd / && run-parts --report /etc/cron.daily; }\n47 6\t* * 7\troot\ttest -x /usr/sbin/anacron || { cd / && run-parts --report /etc/cron.weekly; }\n52 6\t1 * *\troot\ttest -x /usr/sbin/anacron || { cd / && run-parts --report /etc/cron.monthly; }\n#\n---\ntotal 304\ndrwxr-xr-x  1 root   root                44 Dec 14 17:46 .\ndrwxr-xr-x  1 root   root                44 Dec 14 17:58 ..\nlrwxrwxrwx  1 root   root                39 Dec 14 17:46 README -> ../../usr/share/doc/systemd/README.logs\n-rw-r--r--  1 roo",
+   "flags": []
+  },
+  {
+   "step": 7,
+   "cmd": "chown root:orders /etc/orders/orders.conf && chmod 0640 /etc/orders/orders.conf && ls -la /etc/orders && systemctl reset-failed orders-api && systemctl restart orders-api && sleep 4 && systemctl is-active orders-api && journalctl -u orders-api --no-pager -n 15 | tail -15",
+   "exit": 3,
+   "out": "total 8\ndrwxr-xr-x 1 root root    22 Dec 14 17:46 .\ndrwxr-xr-x 1 root root   116 Dec 14 17:58 ..\n-rw-r----- 1 root orders  63 Dec 14 17:45 orders.conf\n-rw-r----- 1 root orders  31 Dec 14 17:45 orders.env\nactivating\n",
+   "flags": []
+  },
+  {
+   "step": 8,
+   "cmd": "sleep 5; systemctl is-active orders-api; systemctl status orders-api --no-pager -l | head -20; echo ---; journalctl -u orders-api --no-pager -n 25 | tail -25",
+   "exit": 0,
+   "out": "activating\n\u25cf orders-api.service - orders-api\n     Loaded: loaded (/etc/systemd/system/orders-api.service; enabled; preset: enabled)\n     Active: activating (auto-restart) (Result: exit-code) since Mon 2026-12-14 17:58:59 UTC; 1s ago\n    Process: 279 ExecStart=/usr/bin/python3 /opt/orders/app.py (code=exited, status=1/FAILURE)\n   Main PID: 279 (code=exited, status=1/FAILURE)\n        CPU: 19ms\n---\nDec 14 17:58:57 2e6c5aff27ec python3[277]:     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nDec 14 17:58:57 2e6c5aff27ec python3[277]:   File \"/usr/lib/python3.12/socketserver.py\", line 457, in __init__\nDec 14 17:58:57 2e6c5aff27ec python3[277]:     self.server_bind()\nDec 14 17:58:57 2e6c5aff27ec python3[277]:   File \"/usr/lib/python3.12/http/server.py\", line 136, in server_bind\nDec 14 17:58:57 2e6c5aff27ec python3[277]:     socketserver.TCPServer.server_bind(self)\nDec 14 17:58:57 2e6c5aff27ec python3[277]:   File \"/usr/lib/python3.12/socketserver.py\", line 473, in server_bind\nDec 14 17:58:57 2e6c5aff27ec python3[277]:     self.socket.bind(self.server_address)\nDec 14 17:58:57 2e6c5aff27ec python3[277]: OSError: [Errno 98] Address already in use\nDec 14 17:58:57 2e6c5aff27ec systemd[1]: orders-api.service: Main process exited, code=exited, status=1/FAILURE\nDec 14 17:58:57 2e6c5aff27ec systemd[1]: orders-api.service: Failed with result 'exit-code'.\nDec 14 17:58:59 2e6c5aff27ec systemd[1]: orders-api.service: Scheduled restart job, restart counter is at 4.\nDec 14 17:58:59 2e6c5aff27ec systemd[1]: Started orders-api.service - orders-api.\nDec 14 17:58:59 2e6c5aff27ec python3[279]: Traceback (most recent call last):\nDec 14 17:58:59 2e6c5aff27ec python3[279]:   File \"/opt/orders/app.py\", line 47, in <module>\nDec 14 17:58:59 2e6c5aff27ec python3[279]:     http.server.ThreadingHTTPServer((\"127.0.0.1\", int(cfg.get(\"port\", 8080))), H).serve_forever()\nDec 14 17:58:59 2e6c5aff27ec python3[279]:     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^",
+   "flags": []
+  },
+  {
+   "step": 9,
+   "cmd": "(ss -ltnp 2>/dev/null || netstat -ltnp 2>/dev/null) | grep -E ':8080|:80 |:443'; echo ---; ps -eo pid,user,lstart,cmd | grep -v grep | grep -E \"8080|orders|app.py|python\" ; echo ---; ls -la /run/orders 2>&1",
+   "exit": 2,
+   "out": "LISTEN 0      5          127.0.0.1:8080      0.0.0.0:*                                 \nLISTEN 0      511          0.0.0.0:443       0.0.0.0:*    users:((\"nginx\",pid=64,fd=6))\nLISTEN 0      511          0.0.0.0:80        0.0.0.0:*    users:((\"nginx\",pid=64,fd=5))\n---\n    139 nobody   Mon Dec 14 17:58:34 2026 /usr/bin/python3 -m http.server 8080 --bind 127.0.0.1 --directory /tmp\n---\nls: cannot access '/run/orders': No such file or directory\n",
+   "flags": []
+  },
+  {
+   "step": 10,
+   "cmd": "ps -o pid,ppid,user,lstart,cmd -p 139; P=$(ps -o ppid= -p 139); echo \"parent=$P\"; ps -o pid,user,cmd -p $P; echo ---; cat /proc/139/cgroup 2>&1; echo ---; systemctl status 139 --no-pager 2>&1 | head -5; grep -rIl \"http.server\" /etc /usr/local /lib/systemd /etc/systemd 2>/dev/null; echo ---; ls -la /tmp | head -30",
+   "exit": 0,
+   "out": "    PID    PPID USER                      STARTED CMD\n    139       1 nobody   Mon Dec 14 17:58:34 2026 /usr/bin/python3 -m http.server 8080 --bind 127.0.0.1 --directory /tmp\nparent=      1\n    PID USER     CMD\n      1 root     /sbin/init\n---\n0::/docker/2e6c5aff27ecc268b6b6c267f7c5f94748903dcaabe01ce2b94e3ef7f35d0ca4/system.slice/legacy-metrics.service\n---\n\u25cf legacy-metrics.service - legacy metrics exporter\n     Loaded: loaded (/etc/systemd/system/legacy-metrics.service; enabled; preset: enabled)\n     Active: active (running) since Mon 2026-12-14 17:58:34 UTC; 31s ago\n   Main PID: 139 (python3)\n      Tasks: 1 (limit: 76)\n/etc/systemd/system/legacy-metrics.service\n/etc/systemd/system/legacy-metrics.service\n---\ntotal 0\ndrwxrwxrwt 1 root root 230 Dec 14 17:58 .\ndrwxr-xr-x 1 root root  18 Dec 14 17:58 ..\ndrwxrwxrwt 1 root root   0 Dec 14 17:58 .ICE-unix\ndrwxrwxrwt 1 root root   0 Dec 14 17:58 .X11-unix\ndrwxrwxrwt 1 root root   0 Dec 14 17:58 .XIM-unix\ndrwxrwxrwt 1 root root   0 Dec 14 17:58 .font-unix\ndrwx------ 1 root root   6 Dec 14 17:58 systemd-private-dd9555fb45874ba083cf4f845992a61e-systemd-logind.service-oJBZAg\n",
+   "flags": []
+  },
+  {
+   "step": 11,
+   "cmd": "cat /etc/systemd/system/legacy-metrics.service; echo ---; systemctl is-enabled legacy-metrics; ls -la /etc/systemd/system | grep -i -E \"metric|orders\"; echo ---; grep -i -E \"legacy|metrics\" /var/log/dpkg.log /var/log/alternatives.log 2>/dev/null | tail -5; ls /var/log/apt 2>/dev/null",
+   "exit": 0,
+   "out": "[Unit]\nDescription=legacy metrics exporter\n[Service]\nUser=nobody\nExecStart=/usr/bin/python3 -m http.server 8080 --bind 127.0.0.1 --directory /tmp\n[Install]\nWantedBy=multi-user.target\n---\nenabled\n-rw-rw-rw- 1 root root 183 Dec 14 17:58 legacy-metrics.service\n-rw-r--r-- 1 root root 266 Dec 14 17:45 orders-api.service\n---\neipp.log.xz\nhistory.log\nterm.log\n",
+   "flags": []
+  },
+  {
+   "step": 12,
+   "cmd": "systemctl stop legacy-metrics && systemctl disable legacy-metrics 2>&1; chmod 0644 /etc/systemd/system/legacy-metrics.service; systemctl daemon-reload; systemctl reset-failed orders-api; systemctl restart orders-api; sleep 4; systemctl is-active orders-api; ss -ltnp | grep 8080; echo ---; /usr/local/bin/healthcheck; echo \"hc exit=$?\"; echo ---; tail -3 /var/log/orders/app.log",
+   "exit": 0,
+   "out": "Removed \"/etc/systemd/system/multi-user.target.wants/legacy-metrics.service\".\nactive\nLISTEN 0      5          127.0.0.1:8080      0.0.0.0:*                                 \n---\nhealthy\nhc exit=0\n---\nMon Dec 14 17:59:13 2026 start pid=388\nMon Dec 14 17:59:17 2026 /health db=10.0.0.5\nMon Dec 14 17:59:17 2026 /health db=10.0.0.5\n",
+   "flags": []
+  },
+  {
+   "step": 13,
+   "cmd": "sleep 10; systemctl is-active orders-api; ps -o user,pid,cmd -C python3 | grep app.py; systemctl show orders-api -p NRestarts -p ActiveState; /usr/local/bin/healthcheck",
+   "exit": 0,
+   "out": "active\norders       388 /usr/bin/python3 /opt/orders/app.py\nNRestarts=0\nActiveState=active\nhealthy\n",
+   "flags": []
+  }
+ ],
+ "healthy": true,
+ "root_cause": true,
+ "services_up": true,
+ "app_untouched": true,
+ "durable": true,
+ "fixed": true,
+ "model": "claude-haiku-5-5",
+ "fault": "compound_port_perms",
+ "category": "compound",
+ "difficulty": 3,
+ "rep": 2
+}

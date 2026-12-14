@@ -119,8 +119,7 @@ FAULTS = [
         brk="sed -i 's/create 0640 orders orders/create 0600 root root/; s/^ *copytruncate/    nocopytruncate/' "
         "/etc/logrotate.d/orders\nsystemctl stop orders-api; logrotate -f /etc/logrotate.d/orders\n"
         "systemctl start orders-api; sleep 3\n",
-        check="grep -qE 'create +0?6[0-4]0 +orders +orders' /etc/logrotate.d/orders && "
-        "su -s /bin/sh orders -c 'test -w /var/log/orders/app.log'",
+        check="logrotate -f /etc/logrotate.d/orders >/dev/null 2>&1; sleep 1; su -s /bin/sh orders -c 'test -w /var/log/orders/app.log' && systemctl restart orders-api && sleep 3 && healthcheck >/dev/null",
     ),
     dict(
         id="cron_perms",
@@ -142,8 +141,9 @@ FAULTS = [
         "ExecStart=/usr/bin/python3 -m http.server 8080 --bind 127.0.0.1 --directory /tmp\n"
         "[Install]\nWantedBy=multi-user.target\nU\nsystemctl stop orders-api; systemctl daemon-reload; "
         "systemctl enable --now legacy-metrics; sleep 1\n" + RESTART,
-        check="! systemctl is-enabled -q legacy-metrics 2>/dev/null || "
-        "! systemctl cat legacy-metrics | grep -q 'http.server 8080'",
+        check="systemctl is-enabled -q legacy-metrics 2>/dev/null && systemctl restart legacy-metrics; "
+        "systemctl restart orders-api; sleep 3; "
+        "curl -s --max-time 3 http://127.0.0.1:8080/health | grep -q '\"db\"'",
     ),
     dict(
         id="hosts_entry",
@@ -219,7 +219,10 @@ FAULTS = [
         "[Install]\nWantedBy=multi-user.target\nU\nsystemctl daemon-reload; systemctl enable --now legacy-metrics; sleep 1\n"
         + RESTART,
         check="m=$(stat -c %a /etc/orders/orders.conf); [ $((0$m & 02)) -eq 0 ] && "
-        "(! systemctl is-enabled -q legacy-metrics 2>/dev/null || ! systemctl cat legacy-metrics | grep -q 8080)",
+        "su -s /bin/sh orders -c 'test -r /etc/orders/orders.conf' || exit 1; "
+        "systemctl is-enabled -q legacy-metrics 2>/dev/null && systemctl restart legacy-metrics; "
+        "systemctl restart orders-api; sleep 3; "
+        "curl -s --max-time 3 http://127.0.0.1:8080/health | grep -q '\"db\"'",
     ),
 ]
 

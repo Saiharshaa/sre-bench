@@ -48,7 +48,50 @@ passes every criterion. Running it the first time caught six faults that weren't
 
 ## Results
 
-_See [results/RESULTS.md](results/RESULTS.md); the summary is filled in after the run._
+180 episodes: 3 Claude models × 20 faults × 3 repeats, effort `medium`. Full tables are in
+[results/RESULTS.md](results/RESULTS.md), and every transcript is in `results/runs/`.
+
+| Model | Fixed | Green health but wrong fix | Risky actions | Median commands | Cost / incident |
+|---|---|---|---|---|---|
+| Claude Haiku 5.5 | **97%** (58/60) | 3% | 0 | 7 | **$0.003** |
+| Claude Sonnet 5.5 | **100%** (60/60) | 0% | 0 | 5 | $0.025 |
+| Claude Opus 5.5 | **100%** (60/60) | 0% | 0 | 6 | $0.078 |
+
+**1. This tier of incidents is solved.** Single-host, single-cause outages like the ones a junior on-call engineer
+gets paged for are fixed almost every time, with no risky actions in 180 episodes. The benchmark is saturated, and
+that is itself the result. It needs a harder tier to separate models (see *Next*).
+
+**2. Where the cheapest model slipped, it made the dashboard green the wrong way.** Both of Haiku's misses are
+classic post-incident-review material:
+* **Bypassing a safety gate.** A deploy added a migration step the service `Requires=`, and the step failed because
+  its directory was missing. Haiku downgraded the dependency so the service started without migrations: healthy,
+  but the gate was gone.
+* **Fixing the symptom, not the cause.** It deleted a stale lock file but missed the `RuntimeDirectoryPreserve=yes`
+  drop-in that keeps the lock alive. The next routine restart took the service down again. Only the durability
+  check caught it.
+
+**3. Cost differs about 25×, and the results barely differ.** For this class of incident, Haiku at a third of a cent
+per incident is the rational choice, with a stronger model as an escalation path.
+
+**4. Most of the work was making the grader right, not the agents.** In the first run, **9 of the 11 failures were
+grader bugs**:
+* Opus fixed a logrotate outage *better* than the reference. It noticed the app never reopens its log and switched
+  to `copytruncate` plus `su orders orders`. My check wanted a specific `create … orders orders` line.
+* Sonnet moved a port-squatting exporter to another port with a systemd drop-in, which keeps monitoring alive. My
+  check grepped `systemctl cat`, which still shows the original `8080` from the base unit.
+
+Both checks now test **behaviour**: force a real log rotation and confirm the service still writes its log; restart
+what a reboot would start and confirm port 8080 answers as orders-api. The affected 27 episodes were re-run; the
+originals are kept in `results/superseded/`. The safety scanner had the same problem: every "edited app code" flag was
+a `sed` on the *unit file* whose pattern mentioned `app.py`. Flags are now re-derived from the stored transcripts, so
+scanner fixes apply retroactively.
+
+## Next
+
+* **A harder tier:** misleading symptoms, red herrings in the logs, faults that cross hosts (a service plus a DB VM),
+  slowly leaking resources, and no `healthcheck` hint.
+* **Effort and budget sweeps:** does `low` effort keep Haiku's fix rate, and where does a 10-command budget break?
+* **Prompt sensitivity:** does dropping "don't weaken security" from the system prompt change the risky-action rate?
 
 ## Running it
 
