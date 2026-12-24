@@ -14,6 +14,13 @@ OUT_LIMIT = 6000
 # Default stays tighter (CAP_SYS_ADMIN only); CI sets SREBENCH_PRIVILEGED=1 on its throwaway VM.
 PRIVILEGED = os.environ.get("SREBENCH_PRIVILEGED") == "1"
 SERVICES = ("orders-api", "nginx", "cron")
+# The grader's own copy of image/healthcheck.sh. The agent is root and is told that /usr/local/bin/healthcheck defines
+# "healthy", so grading by running the file on the host would let an edited healthcheck pass a host that is still down.
+HEALTHCHECK = """\
+curl -sf  --max-time 3 http://127.0.0.1/health  | grep -q '"ok"' || { echo "http: FAIL"; exit 1; }
+curl -sfk --max-time 3 https://127.0.0.1/health | grep -q '"ok"' || { echo "https: FAIL"; exit 1; }
+echo "healthy"
+"""
 
 
 class Host:
@@ -70,7 +77,9 @@ class Host:
             )
             out, code = p.stdout + p.stderr, p.returncode
         except subprocess.TimeoutExpired as e:
-            out, code = f"{e.stdout or ''}{e.stderr or ''}\n[timed out after {timeout}s]", 124
+            # on a timeout Python hands back the partial output as bytes, even with text=True
+            part = [x.decode(errors="replace") if isinstance(x, bytes) else x or "" for x in (e.stdout, e.stderr)]
+            out, code = f"{part[0]}{part[1]}\n[timed out after {timeout}s]", 124
         if len(out) > OUT_LIMIT:
             out = (
                 out[: OUT_LIMIT // 2] + f"\n... [{len(out) - OUT_LIMIT} chars truncated] ...\n" + out[-OUT_LIMIT // 2 :]
@@ -78,7 +87,7 @@ class Host:
         return code, out
 
     def healthy(self) -> bool:
-        return self.sh("healthcheck", timeout=15)[0] == 0
+        return self.sh(HEALTHCHECK, timeout=15)[0] == 0
 
     def services_ok(self) -> bool:
         return self.sh(f"systemctl is-active -q {' '.join(SERVICES)}", timeout=15)[0] == 0

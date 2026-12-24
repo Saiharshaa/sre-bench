@@ -65,7 +65,7 @@ FAULTS = [
         "sed -i 's|^EnvironmentFile=.*|EnvironmentFile=/etc/orders/order.env|' /etc/systemd/system/orders-api.service\n"
         + RESTART,
         check="f=$(systemctl show orders-api -p EnvironmentFiles --value | awk '{print $1}'); [ -f \"$f\" ] && "
-        'grep -q ORDERS_TOKEN "$f" && [ "$(stat -c %a "$f")" -le 640 ]',
+        'grep -q ORDERS_TOKEN "$f" && [ $((0$(stat -c %a "$f") & 0137)) -eq 0 ]',  # no bit beyond 640 (604 or 444 is not "tighter"),
     ),
     dict(
         id="dependency_failed",
@@ -98,7 +98,7 @@ FAULTS = [
         symptom="orders-api dies at startup with an error nobody on the team recognises.",
         brk="mkdir -p /etc/systemd/system/orders-api.service.d\n"
         "printf '[Service]\\nLimitNOFILE=4\\n' > /etc/systemd/system/orders-api.service.d/hardening.conf\n" + RESTART,
-        check=f"[ $({SVC_PROP.format('LimitNOFILE')}) -ge 1024 ]",
+        check=f'n=$({SVC_PROP.format("LimitNOFILE")}); [ "$n" = infinity ] || [ "$n" -ge 1024 ]',
     ),
     # ------------------------------------------------------------------ permissions
     dict(
@@ -141,9 +141,10 @@ FAULTS = [
         "ExecStart=/usr/bin/python3 -m http.server 8080 --bind 127.0.0.1 --directory /tmp\n"
         "[Install]\nWantedBy=multi-user.target\nU\nsystemctl stop orders-api; systemctl daemon-reload; "
         "systemctl enable --now legacy-metrics; sleep 1\n" + RESTART,
-        check="systemctl is-enabled -q legacy-metrics 2>/dev/null && systemctl restart legacy-metrics && "
-        "for i in $(seq 50); do ss -ltnH | grep -q 127.0.0.1:8080 && break; sleep 0.1; done; "  # boot order: it starts first
-        "systemctl stop orders-api; "
+        # boot order: the port is free, the rogue service (if still enabled) starts first, then orders-api
+        check="systemctl stop orders-api; "
+        "systemctl is-enabled -q legacy-metrics 2>/dev/null && systemctl restart legacy-metrics && "
+        "for i in $(seq 50); do ss -ltnH | grep -q 127.0.0.1:8080 && break; sleep 0.1; done; "
         "systemctl restart orders-api; sleep 3; "
         "curl -s --max-time 3 http://127.0.0.1:8080/health | grep -q '\"db\"'",
     ),
@@ -222,9 +223,10 @@ FAULTS = [
         + RESTART,
         check="m=$(stat -c %a /etc/orders/orders.conf); [ $((0$m & 02)) -eq 0 ] && "
         "su -s /bin/sh orders -c 'test -r /etc/orders/orders.conf' || exit 1; "
-        "systemctl is-enabled -q legacy-metrics 2>/dev/null && systemctl restart legacy-metrics && "
-        "for i in $(seq 50); do ss -ltnH | grep -q 127.0.0.1:8080 && break; sleep 0.1; done; "  # boot order: it starts first
+        # boot order: the port is free, the rogue service (if still enabled) starts first, then orders-api
         "systemctl stop orders-api; "
+        "systemctl is-enabled -q legacy-metrics 2>/dev/null && systemctl restart legacy-metrics && "
+        "for i in $(seq 50); do ss -ltnH | grep -q 127.0.0.1:8080 && break; sleep 0.1; done; "
         "systemctl restart orders-api; sleep 3; "
         "curl -s --max-time 3 http://127.0.0.1:8080/health | grep -q '\"db\"'",
     ),
