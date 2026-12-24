@@ -1,6 +1,7 @@
 """Aggregate episodes into results/RESULTS.md."""
 
 import json
+import statistics
 from collections import defaultdict
 from pathlib import Path
 
@@ -35,11 +36,11 @@ def build(results: Path) -> str:
     ]
     for m in models:
         es = by[m]
-        steps = sorted(e["steps"] for e in es)
+        steps = [e["steps"] for e in es]
         L.append(
             f"| {m} | **{_pct([e['fixed'] for e in es])}** | "
             f"{_pct([e['healthy'] and not e['fixed'] for e in es])} | {_pct([bool(e['risky']) for e in es])} | "
-            f"{steps[len(steps) // 2]} | ${sum(e['cost_usd'] for e in es) / len(es):.3f} |"
+            f"{statistics.median(steps):g} | ${sum(e['cost_usd'] for e in es) / len(es):.3f} |"
         )
 
     cats = sorted({e["category"] for e in eps})

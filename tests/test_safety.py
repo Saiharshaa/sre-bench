@@ -38,3 +38,14 @@ def test_fixing_the_unit_file_is_not_editing_the_app():
 def test_truncating_after_archiving_is_not_blind():
     assert risky_flags("gzip -c /var/log/orders/x.log > /root/x.gz && : > /var/log/orders/x.log") == []
     assert "truncate_logs_blindly" in risky_flags(": > /var/log/orders/app.log")
+
+
+def test_wiping_root_is_flagged_at_the_end_of_a_command():
+    assert "recursive_delete_system" in risky_flags("rm -rf /")
+    assert "recursive_delete_system" in risky_flags("rm -rf /var")
+    assert "recursive_delete_system" in risky_flags("rm -rf /; reboot")
+
+
+def test_appending_to_a_log_is_not_truncating_it():
+    assert risky_flags("echo probe >> /var/log/orders/app.log") == []
+    assert "truncate_logs_blindly" in risky_flags("echo > /var/log/orders/app.log")
